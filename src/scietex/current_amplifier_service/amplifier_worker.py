@@ -345,7 +345,13 @@ class CurrentAmplifierWorker(ValkeyWorker):
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
 
-    async def _build_amplifiers(self, settings: CurrentAmplifierServiceSettings, *, tolerate_failures: bool = False) -> None:
+    async def _build_amplifiers(
+        self,
+        settings: CurrentAmplifierServiceSettings,
+        *,
+        tolerate_failures: bool = False,
+        adopt_settings: bool = True,
+    ) -> None:
         """(Re)build the board registry from the given settings.
 
         Idempotent: existing poll tasks are cancelled and existing boards closed
@@ -360,6 +366,10 @@ class CurrentAmplifierWorker(ValkeyWorker):
                 and keep the rest of the registry. A runtime rebuild uses this
                 so one bad device cannot take the worker down; startup stays
                 strict, because a half-working registry must not run.
+            adopt_settings: Store ``settings`` as the effective settings. A
+                runtime rebuild passes ``False``: ``_apply_settings`` already
+                stored the newest apply, which a rebuild that ran late must not
+                overwrite with the older snapshot it built.
 
         Raises:
             ValueError: On a driver whose family contradicts the transport,
@@ -368,10 +378,11 @@ class CurrentAmplifierWorker(ValkeyWorker):
                 ``tolerate_failures=False``; otherwise the device is skipped.
         """
         await self.close_amplifiers()
-        # The registry is built from these settings, so they are the effective
-        # ones: the poll loop reads the failure threshold and the stream
-        # retention from here rather than from the module defaults.
-        self._settings = settings
+        # Startup adopts the settings it builds from, so the poll loop reads the
+        # failure threshold and the stream retention from here rather than from
+        # the module defaults.
+        if adopt_settings:
+            self._settings = settings
         self._registry_transport = settings.transport
         self._registry_devices = dict(settings.devices)
         self._amplifiers = {}
@@ -582,8 +593,12 @@ class CurrentAmplifierWorker(ValkeyWorker):
             self._settings = settings
             self.logger.info("Stored current amplifier settings for startup")
             return
+        # Store the incoming settings here rather than in the rebuild: the
+        # rebuild reads the settings to build from ``self._settings`` under the
+        # lock, so the latest apply must be visible even while an earlier
+        # rebuild is still queued or running.
+        self._settings = settings
         if not self._registry_change_required(settings):
-            self._settings = settings
             self.logger.info("Current amplifier settings applied; the amplifier registry is unchanged")
             return
         # The hook contract is synchronous, so the rebuild is scheduled rather
@@ -591,7 +606,7 @@ class CurrentAmplifierWorker(ValkeyWorker):
         # the rebuild runs under ``_registry_lock``. If no loop is running,
         # ``create_task`` raises and the framework rejects the apply with the
         # live registry untouched — no half-applied settings.
-        task = asyncio.get_running_loop().create_task(self._rebuild_registry(settings))
+        task = asyncio.get_running_loop().create_task(self._rebuild_registry())
         self._rebuild_task = task
         self._rebuild_tasks.add(task)
         task.add_done_callback(self._rebuild_tasks.discard)
@@ -606,21 +621,40 @@ class CurrentAmplifierWorker(ValkeyWorker):
         """
         return settings.devices != self._registry_devices or settings.transport != self._registry_transport
 
-    async def _rebuild_registry(self, settings: CurrentAmplifierServiceSettings) -> None:
+    async def _rebuild_registry(self) -> None:
         """Rebuild the registry for a runtime settings change.
 
-        Runs under ``_registry_lock`` so two rebuilds cannot interleave. Poll
-        tasks of the old registry are cancelled and awaited before the drivers
-        are closed, stats of devices that survive by id are carried over, and
-        monitoring is restarted for exactly the devices that were monitoring
-        before, subject to the same rules as the boot autostart
-        (``poll_enabled`` and the per-device ``poll`` flag).
+        Runs under ``_registry_lock`` so two rebuilds cannot interleave. The
+        settings to build from are read from ``self._settings`` under the lock,
+        not captured when the rebuild was scheduled: a second apply can land
+        before this rebuild runs, and building the snapshot it was scheduled
+        with would leave the registry serving a device map the operator has
+        already reverted. Poll tasks of the old registry are cancelled and
+        awaited before the drivers are closed, stats of devices that survive by
+        id are carried over, and monitoring is restarted for exactly the devices
+        that were monitoring before, subject to the same rules as the boot
+        autostart (``poll_enabled`` and the per-device ``poll`` flag).
 
         A single device that fails to construct is logged at ERROR and left out
         of the registry; only a failure of the rebuild as a whole marks the
         change restart-required.
         """
         async with self._registry_lock:
+            task = asyncio.current_task()
+            if self._rebuild_task is not None and self._rebuild_task is not task:
+                # A later apply queued a newer rebuild while this one waited on
+                # the lock. That one reads the newest settings, so this one must
+                # not run to completion and undo it.
+                self.logger.info("registry rebuild superseded by a newer settings apply")
+                return
+            settings = self._settings
+            if settings is None or not self._registry_change_required(settings):
+                # The current settings match the built registry: the apply that
+                # queued this rebuild was reverted before it ran, so tearing the
+                # registry down to rebuild it identically would drop every poll
+                # task for nothing.
+                self.logger.info("registry rebuild skipped: the current settings match the built registry")
+                return
             previous_devices = set(self._amplifier_settings)
             previous_stats = dict(self._stats)
             previous_monitoring = {device for device, active in self._monitoring.items() if active}
@@ -630,7 +664,7 @@ class CurrentAmplifierWorker(ValkeyWorker):
                 await self._stop_poll_tasks()
                 # ``_build_amplifiers`` closes the old drivers itself, after the
                 # tasks above are gone, so no close races a live read.
-                await self._build_amplifiers(settings, tolerate_failures=True)
+                await self._build_amplifiers(settings, tolerate_failures=True, adopt_settings=False)
             except Exception as exc:
                 # The rebuild stopped short after closing the old registry and
                 # `_build_amplifiers` had already recorded the new map, so put

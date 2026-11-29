@@ -885,6 +885,98 @@ async def test_rebuild_on_device_removal_stops_its_poll_task(tmp_path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_queued_rebuild_builds_the_latest_settings_not_the_scheduled_snapshot(tmp_path) -> None:
+    """A revert applied before the queued rebuild runs wins over the snapshot it was scheduled with."""
+    worker = _make_worker(tmp_path)
+    await worker._build_amplifiers(make_settings({"a": make_device_settings(address=2)}))
+    worker._startup_complete = True
+
+    # Envelope A grows the device map, queueing a rebuild; envelope B reverts to
+    # the built map before the rebuild acquires the lock, so B itself needs no
+    # rebuild. Building A's captured snapshot would leave the registry on a map
+    # the operator already reverted.
+    worker._apply_settings(make_settings({"a": make_device_settings(address=2), "b": make_device_settings(address=3)}))
+    worker._apply_settings(make_settings({"a": make_device_settings(address=2)}))
+    task = worker._rebuild_task
+    assert task is not None
+
+    await task
+
+    assert set(worker.amplifiers) == {"a"}
+    assert worker.settings is not None
+    assert set(worker.settings.devices) == {"a"}
+    assert set(worker.amplifier_settings) == {"a"}
+    await worker.close_amplifiers()
+
+
+@pytest.mark.asyncio
+async def test_superseded_rebuild_matching_the_registry_closes_no_driver(tmp_path, caplog) -> None:
+    """A rebuild whose settings were reverted stops neither poll tasks nor drivers."""
+    worker = _make_worker(tmp_path)
+    await worker._build_amplifiers(make_settings({"a": make_device_settings(address=2)}))
+    existing = worker.amplifiers["a"]
+    worker._startup_complete = True
+
+    worker._apply_settings(make_settings({"a": make_device_settings(address=2), "b": make_device_settings(address=3)}))
+    worker._apply_settings(make_settings({"a": make_device_settings(address=2)}))
+    task = worker._rebuild_task
+    assert task is not None
+
+    with caplog.at_level(logging.INFO):
+        await task
+
+    assert existing.close_calls == 0
+    assert worker.amplifiers["a"] is existing
+    assert set(worker.amplifiers) == {"a"}
+    messages = [record.getMessage() for record in caplog.records]
+    assert "registry rebuild skipped: the current settings match the built registry" in messages
+    await worker.close_amplifiers()
+
+
+@pytest.mark.asyncio
+async def test_three_rapid_applies_leave_the_registry_matching_the_last(tmp_path) -> None:
+    """Three queued rebuilds settle on the third apply: the newest build wins."""
+    worker = _make_worker(tmp_path)
+    await worker._build_amplifiers(make_settings({"a": make_device_settings(address=2)}))
+    worker._startup_complete = True
+
+    worker._apply_settings(make_settings({"a": make_device_settings(address=2), "b": make_device_settings(address=3)}))
+    first = worker._rebuild_task
+    worker._apply_settings(
+        make_settings(
+            {
+                "a": make_device_settings(address=2),
+                "b": make_device_settings(address=3),
+                "c": make_device_settings(address=4),
+            }
+        )
+    )
+    second = worker._rebuild_task
+    worker._apply_settings(
+        make_settings(
+            {
+                "a": make_device_settings(address=2),
+                "b": make_device_settings(address=3),
+                "c": make_device_settings(address=4),
+                "d": make_device_settings(address=5),
+            }
+        )
+    )
+    third = worker._rebuild_task
+
+    assert first is not None
+    assert second is not None
+    assert third is not None
+    assert len({first, second, third}) == 3
+    await asyncio.gather(first, second, third)
+
+    assert set(worker.amplifiers) == {"a", "b", "c", "d"}
+    assert worker.settings is not None
+    assert set(worker.settings.devices) == {"a", "b", "c", "d"}
+    await worker.close_amplifiers()
+
+
+@pytest.mark.asyncio
 async def test_rebuild_is_serialized_on_the_registry_lock(tmp_path, monkeypatch) -> None:
     """A second rebuild waits for the first: no close or construct interleaves."""
     _GatedAmplifier.events = []
