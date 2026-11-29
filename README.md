@@ -114,7 +114,7 @@ only and is never an address.
 | `devices.<id>.poll_interval` | `1.0` | Seconds between reads; must be positive. |
 | `devices.<id>.relay_settle_s` | driver default (`0.008`) | Optional. Delay after a make write before the dependent relays move. Forwarded only when set and only if the driver accepts the keyword. |
 | `name` | `None` | Carried by the plugin payload and accepted for compatibility; the instance name is framework-owned, so it is ignored. |
-| `poll_enabled` | `true` | Gates the poll plan as a whole; `false` starts nothing. |
+| `poll_enabled` | `true` | Gates the poll plan as a whole; `false` starts nothing, not even at boot. With `true`, monitoring starts for every `poll: true` board when the service boots. |
 | `failure_threshold` | `3` | Consecutive failed reads before a board is reported as disconnected. One dropped frame on an RS485 segment must not flip the status. |
 | `stream_maxlen` | `10000` | Entries retained per board's readings stream. |
 
@@ -156,8 +156,13 @@ by dependency pins, because the gateway is a separate deployment: check the
 image tag of the `scietex.modbus_service` container rather than assuming pip
 resolved it.
 
-A configuration change at runtime is **restart-required**: the board registry is
-not live-rebuilt.
+A configuration change at runtime is applied live to the board registry: a
+changed `devices` map or `transport` stops the poll tasks, closes the old
+drivers, constructs the new ones, and resumes monitoring for the devices that
+were monitoring before. A device whose driver fails to construct is logged at
+ERROR and left out; the other boards keep running. A restart is only required
+when the rebuild itself fails. Boot resumes the poll plan by itself when
+`poll_enabled` is true; a board with `poll: false` still starts only on demand.
 
 ### Breaking changes in 0.3.0
 

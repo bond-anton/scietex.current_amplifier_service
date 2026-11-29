@@ -11,7 +11,9 @@ merged remote-config section (the L3 ``current_amplifier`` section replaces the
 YAML device map wholesale, it is never merged by device id). A ``Telemetry``
 manager publishes a service snapshot every 2 s so the UI can observe the
 configured/live state, and one long-lived poll task per polled device publishes
-readings to a per-device Valkey stream.
+readings to a per-device Valkey stream. A runtime settings change to the device
+map or the transport rebuilds the registry in place instead of asking for a
+container restart.
 
 Unlike `scietex.vfd_service.vfd_worker`, this worker has no persistent transport
 to open: the EBIC driver connects the serial port or the TCP gateway once per
@@ -140,8 +142,13 @@ class CurrentAmplifierWorker(ValkeyWorker):
     device id.
 
     A device is polled by one long-lived task; it is never connected during
-    startup, so an offline board does not block the service. A reconfig at
-    runtime is restart-required (the registry is not live-rebuilt).
+    startup, so an offline board does not block the service. A runtime change to
+    the device map or the transport rebuilds the registry in place: poll tasks
+    are stopped before their drivers are closed, and the rebuild is serialised
+    on ``_registry_lock`` so concurrent applies cannot interleave. Monitoring
+    starts by itself at boot when ``poll_enabled`` is true, so a restarted
+    container does not publish all-null telemetry until an operator presses
+    "start".
     """
 
     def __init__(self, config: ValkeyWorkerConfig | None = None, *, client_factory=None, theme=None) -> None:
@@ -153,10 +160,28 @@ class CurrentAmplifierWorker(ValkeyWorker):
         self._poll_tasks: dict[str, asyncio.Task[None]] = {}
         self._connected: dict[str, bool] = {}
         self._stats: dict[str, AmplifierStats] = {}
+        # The transport and device map the live registry was built from. Kept
+        # apart from ``_settings`` because the settings hook stores the incoming
+        # settings before the rebuild that applies them runs. The device map
+        # includes a device whose driver failed to construct; comparing against
+        # the constructed subset would make every later apply look like a change
+        # and re-run the rebuild.
+        self._registry_transport: AmplifierTransportSettings | None = None
+        self._registry_devices: dict[str, AmplifierDeviceSettings] = {}
+        # Serialises rebuilds. The config hook only schedules a rebuild and
+        # returns, so a second apply can schedule a second rebuild while the
+        # first is still closing and constructing drivers; without the lock the
+        # two would interleave and corrupt the registry.
+        self._registry_lock = asyncio.Lock()
+        # ``_rebuild_task`` is the newest rebuild handle, for a caller that wants
+        # to await it. The set carries every rebuild still scheduled or running,
+        # so shutdown can cancel one that a later apply has superseded.
+        self._rebuild_task: asyncio.Task[None] | None = None
+        self._rebuild_tasks: set[asyncio.Task[None]] = set()
         # Startup guard: the config apply hook runs both during
         # ``super().initialize()`` (L2/L3 delivery, where ``initialize`` itself
-        # builds the registry) and at runtime (where a change is restart-
-        # required). False until ``initialize`` returns.
+        # builds the registry) and at runtime (where a device-map or transport
+        # change is applied by a rebuild). False until ``initialize`` returns.
         self._startup_complete: bool = False
         self._restart_required: bool = False
         # Telemetry encoding is done with an encoder owned here (the framework's
@@ -212,7 +237,11 @@ class CurrentAmplifierWorker(ValkeyWorker):
 
     @property
     def restart_required(self) -> bool:
-        """Whether a post-startup settings apply requires a restart to rebuild the registry."""
+        """Whether a runtime change could not be applied and needs a restart.
+
+        A device-map or transport change is applied by rebuilding the registry,
+        so this stays `False` unless that rebuild failed as a whole.
+        """
         return self._restart_required
 
     @property
@@ -289,14 +318,34 @@ class CurrentAmplifierWorker(ValkeyWorker):
 
         self._startup_complete = True
         self.logger.info("Current amplifier service started: %d device(s)", len(self._amplifiers))
+        # Telemetry that is all-null until an operator presses "start" is
+        # indistinguishable from a fault, so a boot with polling enabled
+        # resumes the poll plan by itself. ``start_monitoring`` still honours
+        # the per-device ``poll`` flag, and ``poll_enabled=false`` stays the
+        # explicit "manual only" mode.
+        if self._settings is not None and self._settings.poll_enabled:
+            resumed = self.start_monitoring(None)
+            if resumed:
+                self.logger.info("monitoring resumed for %s", sorted(resumed))
         return True
 
     async def cleanup(self) -> None:
         """Cancel poll tasks and close boards, then the framework resources."""
+        await self._cancel_rebuild()
         await self.close_amplifiers()
         await super().cleanup()
 
-    async def _build_amplifiers(self, settings: CurrentAmplifierServiceSettings) -> None:
+    async def _cancel_rebuild(self) -> None:
+        """Cancel scheduled and running rebuilds so shutdown cannot resurrect boards."""
+        tasks = [task for task in self._rebuild_tasks if not task.done()]
+        for task in tasks:
+            task.cancel()
+        self._rebuild_tasks.clear()
+        self._rebuild_task = None
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def _build_amplifiers(self, settings: CurrentAmplifierServiceSettings, *, tolerate_failures: bool = False) -> None:
         """(Re)build the board registry from the given settings.
 
         Idempotent: existing poll tasks are cancelled and existing boards closed
@@ -307,17 +356,24 @@ class CurrentAmplifierWorker(ValkeyWorker):
 
         Args:
             settings: The authoritative settings to build from.
+            tolerate_failures: Log a device whose driver cannot be constructed
+                and keep the rest of the registry. A runtime rebuild uses this
+                so one bad device cannot take the worker down; startup stays
+                strict, because a half-working registry must not run.
 
         Raises:
             ValueError: On a driver whose family contradicts the transport,
                 invalid serial settings, an unresolvable driver, or an instance
-                that does not satisfy `CurrentAmplifierProtocol`.
+                that does not satisfy `CurrentAmplifierProtocol`. Only with
+                ``tolerate_failures=False``; otherwise the device is skipped.
         """
         await self.close_amplifiers()
         # The registry is built from these settings, so they are the effective
         # ones: the poll loop reads the failure threshold and the stream
         # retention from here rather than from the module defaults.
         self._settings = settings
+        self._registry_transport = settings.transport
+        self._registry_devices = dict(settings.devices)
         self._amplifiers = {}
         self._amplifier_settings = {}
         self._monitoring = {}
@@ -325,41 +381,58 @@ class CurrentAmplifierWorker(ValkeyWorker):
         self._stats = {}
 
         for device_id, device in settings.devices.items():
-            driver = resolve_driver(device.driver)
-            # The transport decides the constructor shape: the serial driver takes
-            # a connection config, the TCP driver takes the gateway endpoint. The
-            # driver family is re-checked against the transport here, before any
-            # instance is created, so a settings object built outside the
-            # validated config path cannot put a TCP driver on a serial segment.
-            kwargs = self._driver_kwargs(device_id, device, settings.transport)
-            # Only pass the settle delay when configured and when the driver
-            # takes it: a driver that declares no such parameter would raise
-            # TypeError on construction.
-            if device.relay_settle_s is not None:
-                if _accepts_keyword(driver, "relay_settle_s"):
-                    kwargs["relay_settle_s"] = device.relay_settle_s
-                else:
-                    self.logger.warning(
-                        "Driver %r for amplifier %r does not accept relay_settle_s; "
-                        "the configured %s s is ignored and the driver keeps its own default.",
-                        device.driver,
-                        device_id,
-                        device.relay_settle_s,
-                    )
-            amplifier = cast(Any, driver)(**kwargs)
-            if not isinstance(amplifier, CurrentAmplifierProtocol):
-                self.logger.error(
-                    "Driver %r for amplifier %r is not a CurrentAmplifierProtocol",
-                    device.driver,
-                    device_id,
-                )
-                raise ValueError(f"Driver {device.driver!r} for amplifier {device_id!r} is not a CurrentAmplifierProtocol")
+            try:
+                amplifier = self._create_amplifier(device_id, device, settings.transport)
+            except Exception as exc:
+                if not tolerate_failures:
+                    raise
+                # A failed driver must degrade to "that device is missing"
+                # rather than aborting the rebuild: the surviving boards keep
+                # polling and the operator sees one ERROR per bad device.
+                self.logger.error("Failed to construct amplifier %r: %s", device_id, exc)
+                continue
 
             self._amplifiers[device_id] = amplifier
             self._amplifier_settings[device_id] = device
             self._monitoring[device_id] = False
             self._connected[device_id] = False
             self._stats[device_id] = AmplifierStats()
+
+    def _create_amplifier(
+        self, device_id: str, device: AmplifierDeviceSettings, transport: AmplifierTransportSettings
+    ) -> CurrentAmplifierProtocol:
+        """Instantiate one device's driver from its settings.
+
+        Raises:
+            ValueError: If the driver family contradicts the transport, the
+                driver cannot be resolved, or the instance does not satisfy
+                `CurrentAmplifierProtocol`.
+        """
+        driver = resolve_driver(device.driver)
+        # The transport decides the constructor shape: the serial driver takes
+        # a connection config, the TCP driver takes the gateway endpoint. The
+        # driver family is re-checked against the transport here, before any
+        # instance is created, so a settings object built outside the
+        # validated config path cannot put a TCP driver on a serial segment.
+        kwargs = self._driver_kwargs(device_id, device, transport)
+        # Only pass the settle delay when configured and when the driver
+        # takes it: a driver that declares no such parameter would raise
+        # TypeError on construction.
+        if device.relay_settle_s is not None:
+            if _accepts_keyword(driver, "relay_settle_s"):
+                kwargs["relay_settle_s"] = device.relay_settle_s
+            else:
+                self.logger.warning(
+                    "Driver %r for amplifier %r does not accept relay_settle_s; "
+                    "the configured %s s is ignored and the driver keeps its own default.",
+                    device.driver,
+                    device_id,
+                    device.relay_settle_s,
+                )
+        amplifier = cast(Any, driver)(**kwargs)
+        if not isinstance(amplifier, CurrentAmplifierProtocol):
+            raise ValueError(f"Driver {device.driver!r} for amplifier {device_id!r} is not a CurrentAmplifierProtocol")
+        return amplifier
 
     def _driver_kwargs(
         self, device_id: str, device: AmplifierDeviceSettings, transport: AmplifierTransportSettings
@@ -473,24 +546,116 @@ class CurrentAmplifierWorker(ValkeyWorker):
             except Exception as exc:
                 self.logger.warning("Failed to close amplifier %r: %s", device, exc)
 
+    async def _stop_poll_tasks(self) -> None:
+        """Cancel every poll task and wait for it to unwind before a rebuild.
+
+        Cancelling alone only schedules the cancellation: the task may still be
+        inside ``read_data`` when a rebuild closes the driver under it. Awaited
+        here so no close ever races a live read.
+        """
+        tasks = []
+        for device, task in list(self._poll_tasks.items()):
+            task.cancel()
+            self._monitoring[device] = False
+            self._connected[device] = False
+            tasks.append(task)
+        self._poll_tasks.clear()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
     def _apply_settings(self, settings: CurrentAmplifierServiceSettings) -> None:
         """Apply merged current amplifier settings (sync hook, invoked inline).
 
         During startup the hook only stores: `initialize` builds the registry
-        from the final merged settings. At runtime a change is only stored and
-        flagged restart-required — the registry is not live-rebuilt because the
-        framework's ``_restart_required_fields`` only inspects core settings, so
-        this service tracks its own restart-required state.
+        from the final merged settings. At runtime the fields the poll loop
+        reads live (thresholds, retention) are stored directly; a change to the
+        device map or the transport is applied by scheduling a registry rebuild
+        on the running loop. The hook stays synchronous so the config-apply
+        handler is not blocked, and the rebuild itself is awaitable through
+        ``_rebuild_task``.
+
+        The framework's ``_restart_required_fields`` only inspects core
+        settings, so this service tracks its own restart-required state; it is
+        only raised when a rebuild cannot be completed at all.
         """
-        self._settings = settings
         if not self._startup_complete:
+            self._settings = settings
             self.logger.info("Stored current amplifier settings for startup")
             return
-        self.logger.warning(
-            "Current amplifier settings applied; restart required to rebuild the amplifier registry "
-            "(boards are not live-rebuilt)"
-        )
-        self._restart_required = True
+        if not self._registry_change_required(settings):
+            self._settings = settings
+            self.logger.info("Current amplifier settings applied; the amplifier registry is unchanged")
+            return
+        # The hook contract is synchronous, so the rebuild is scheduled rather
+        # than awaited: the caller (the config-apply handler) returns at once and
+        # the rebuild runs under ``_registry_lock``. If no loop is running,
+        # ``create_task`` raises and the framework rejects the apply with the
+        # live registry untouched — no half-applied settings.
+        task = asyncio.get_running_loop().create_task(self._rebuild_registry(settings))
+        self._rebuild_task = task
+        self._rebuild_tasks.add(task)
+        task.add_done_callback(self._rebuild_tasks.discard)
+
+    def _registry_change_required(self, settings: CurrentAmplifierServiceSettings) -> bool:
+        """Whether ``settings`` differs from the live registry in a rebuilt field.
+
+        Only the device map and the service-wide transport reach a driver
+        constructor, so only their change needs new driver instances. The other
+        fields are read from `_settings` by the poll loop and telemetry on every
+        use, so storing them is enough.
+        """
+        return settings.devices != self._registry_devices or settings.transport != self._registry_transport
+
+    async def _rebuild_registry(self, settings: CurrentAmplifierServiceSettings) -> None:
+        """Rebuild the registry for a runtime settings change.
+
+        Runs under ``_registry_lock`` so two rebuilds cannot interleave. Poll
+        tasks of the old registry are cancelled and awaited before the drivers
+        are closed, stats of devices that survive by id are carried over, and
+        monitoring is restarted for exactly the devices that were monitoring
+        before, subject to the same rules as the boot autostart
+        (``poll_enabled`` and the per-device ``poll`` flag).
+
+        A single device that fails to construct is logged at ERROR and left out
+        of the registry; only a failure of the rebuild as a whole marks the
+        change restart-required.
+        """
+        async with self._registry_lock:
+            previous_devices = set(self._amplifier_settings)
+            previous_stats = dict(self._stats)
+            previous_monitoring = {device for device, active in self._monitoring.items() if active}
+            previous_transport = self._registry_transport
+            previous_registry_devices = dict(self._registry_devices)
+            try:
+                await self._stop_poll_tasks()
+                # ``_build_amplifiers`` closes the old drivers itself, after the
+                # tasks above are gone, so no close races a live read.
+                await self._build_amplifiers(settings, tolerate_failures=True)
+            except Exception as exc:
+                # The rebuild stopped short after closing the old registry and
+                # `_build_amplifiers` had already recorded the new map, so put
+                # the old one back: a later apply must retry the change.
+                self._registry_transport = previous_transport
+                self._registry_devices = previous_registry_devices
+                self._restart_required = True
+                self.logger.error(
+                    "Failed to rebuild the amplifier registry; restart required to apply the device map/transport: %s",
+                    exc,
+                )
+                return
+            for device, stats in previous_stats.items():
+                if device in self._stats:
+                    self._stats[device] = stats
+            restored: list[str] = []
+            for device in sorted(previous_monitoring & set(self._amplifier_settings)):
+                restored.extend(self.start_monitoring(device))
+            self._restart_required = False
+            self.logger.info(
+                "registry rebuilt: +%s -%s monitoring restored=%s",
+                sorted(set(self._amplifier_settings) - previous_devices),
+                sorted(previous_devices - set(self._amplifier_settings)),
+                sorted(restored),
+            )
 
     def _devices(self, device: str | None) -> list[str]:
         """Resolve a device selector to the list of affected device ids.

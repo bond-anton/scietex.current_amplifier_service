@@ -43,6 +43,61 @@ class _NoSettleAmplifier(_FakeAmplifier):
         super().__init__(con_params=con_params, address=address, label=label, logger=logger)
 
 
+class _GatedAmplifier(_FakeAmplifier):
+    """A fake driver that records construct/close/read overlap and gates I/O.
+
+    ``close_gate`` lets a test hold a rebuild inside the close of the old
+    registry and observe whether a second rebuild starts work before the first
+    finishes. ``read_gate`` freezes a poll read so a test can verify the rebuild
+    cancels and awaits it before the driver is closed.
+    """
+
+    events: list[tuple[str, str]] = []
+    close_started: asyncio.Event | None = None
+    close_gate: asyncio.Event | None = None
+    read_started: asyncio.Event | None = None
+    read_gate: asyncio.Event | None = None
+    in_read: bool = False
+    close_saw_read: list[bool] = []
+
+    def __init__(self, con_params=None, address: int = 2, label: str = "EBIC", logger=None) -> None:
+        super().__init__(con_params=con_params, address=address, label=label, logger=logger)
+        type(self).events.append(("construct", label))
+
+    async def read_data(self):
+        type(self).in_read = True
+        try:
+            started = type(self).read_started
+            if started is not None:
+                started.set()
+            gate = type(self).read_gate
+            if gate is not None:
+                await gate.wait()
+            return await super().read_data()
+        finally:
+            type(self).in_read = False
+
+    async def close(self) -> None:
+        type(self).close_saw_read.append(type(self).in_read)
+        type(self).events.append(("close", self.label))
+        started = type(self).close_started
+        if started is not None:
+            started.set()
+        gate = type(self).close_gate
+        if gate is not None:
+            await gate.wait()
+        await super().close()
+
+
+class _BrokenAddressAmplifier(_FakeAmplifier):
+    """A fake driver whose constructor fails for one board address."""
+
+    def __init__(self, con_params=None, address: int = 2, label: str = "EBIC", logger=None) -> None:
+        if address == 3:
+            raise RuntimeError("driver init failed")
+        super().__init__(con_params=con_params, address=address, label=label, logger=logger)
+
+
 class _FakeClient:
     """A glide-client stand-in recording ``xadd`` calls."""
 
@@ -85,6 +140,18 @@ async def _wait_for(predicate: Callable[[], bool], *, timeout: float = 2.0) -> N
             await asyncio.sleep(0)
 
     await asyncio.wait_for(_spin(), timeout)
+
+
+async def _apply_runtime_settings(
+    worker: CurrentAmplifierWorker, settings: CurrentAmplifierServiceSettings
+) -> asyncio.Task[None] | None:
+    """Apply settings the way a running worker does and await the scheduled rebuild."""
+    worker._startup_complete = True
+    worker._apply_settings(settings)
+    task = worker._rebuild_task
+    if task is not None:
+        await task
+    return task
 
 
 @pytest.mark.asyncio
@@ -284,9 +351,50 @@ async def test_initialize_seeds_registry_from_yaml(tmp_path, monkeypatch) -> Non
     assert set(worker.amplifiers) == {"yaml"}
     assert worker.amplifier_settings["yaml"].address == 4
     assert worker._startup_complete is True
-    # Boot seeds the registry but never starts a poll loop.
-    assert worker.monitoring == {"yaml": False}
-    assert worker._poll_tasks == {}
+    # Boot resumes the poll plan: telemetry that is all-null until someone
+    # presses "start" is indistinguishable from a fault.
+    assert worker.monitoring == {"yaml": True}
+    assert set(worker._poll_tasks) == {"yaml"}
+    await worker.cleanup()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("poll_enabled", "expected"),
+    [
+        (True, {"polled": True, "on_demand": False}),
+        (False, {"polled": False, "on_demand": False}),
+    ],
+)
+async def test_initialize_autostarts_the_poll_plan(tmp_path, monkeypatch, caplog, poll_enabled, expected) -> None:
+    """Boot starts monitoring only when ``poll_enabled``; ``poll=false`` stays off."""
+
+    async def fake_initialize(self) -> bool:
+        return True
+
+    monkeypatch.setattr(ValkeyWorker, "initialize", fake_initialize)
+    _write_config(
+        tmp_path,
+        make_settings(
+            {
+                "polled": make_device_settings(address=2, poll=True),
+                "on_demand": make_device_settings(address=3, poll=False),
+            },
+            poll_enabled=poll_enabled,
+        ),
+    )
+    worker = _make_worker(tmp_path)
+
+    with caplog.at_level(logging.INFO):
+        assert await worker.initialize() is True
+
+    assert worker.monitoring == expected
+    assert set(worker._poll_tasks) == {device for device, active in expected.items() if active}
+    messages = [record.getMessage() for record in caplog.records]
+    if poll_enabled:
+        assert "monitoring resumed for ['polled']" in messages
+    else:
+        assert not any("monitoring resumed" in message for message in messages)
     await worker.cleanup()
 
 
@@ -693,17 +801,207 @@ async def test_on_demand_read_of_a_poll_false_device_still_works(tmp_path, monke
     await worker.close_amplifiers()
 
 
-def test_restart_required_after_post_startup_apply(tmp_path) -> None:
-    """A settings apply before startup only stores; after startup it needs a restart."""
+def test_apply_settings_before_startup_only_stores(tmp_path) -> None:
+    """A settings apply during startup only stores; ``initialize`` builds the registry."""
     worker = _make_worker(tmp_path)
     assert worker.restart_required is False
 
-    worker._apply_settings(make_settings())
-    assert worker.restart_required is False
-
-    worker._startup_complete = True
     worker._apply_settings(make_settings({"a": make_device_settings()}))
-    assert worker.restart_required is True
+
+    assert worker.restart_required is False
+    assert worker._rebuild_task is None
+    assert worker.amplifiers == {}
+
+
+@pytest.mark.asyncio
+async def test_live_field_change_needs_no_registry_rebuild(tmp_path) -> None:
+    """Threshold and retention changes are stored live; drivers are not rebuilt."""
+    worker = _make_worker(tmp_path)
+    await worker._build_amplifiers(make_settings({"a": make_device_settings()}))
+    worker._startup_complete = True
+
+    task = await _apply_runtime_settings(
+        worker, make_settings({"a": make_device_settings()}, failure_threshold=5, stream_maxlen=25)
+    )
+
+    assert task is None
+    assert worker.restart_required is False
+    assert worker.settings is not None
+    assert worker.settings.failure_threshold == 5
+    assert worker._failure_threshold() == 5
+    assert worker._stream_maxlen() == 25
+    await worker.close_amplifiers()
+
+
+@pytest.mark.asyncio
+async def test_rebuild_on_device_add_keeps_stats_and_monitoring(tmp_path, caplog) -> None:
+    """A device added at runtime joins the registry without re-creating the worker."""
+    worker = _make_worker(tmp_path)
+    await worker._build_amplifiers(make_settings({"a": make_device_settings(address=2)}))
+    stats_a = worker.stats["a"]
+    stats_a.reading_count = 7
+    assert worker.start_monitoring("a") == ["a"]
+
+    with caplog.at_level(logging.INFO):
+        task = await _apply_runtime_settings(
+            worker,
+            make_settings({"a": make_device_settings(address=2), "b": make_device_settings(address=3)}),
+        )
+
+    assert task is not None
+    assert set(worker.amplifiers) == {"a", "b"}
+    assert worker.amplifier_settings["b"].address == 3
+    assert worker.monitoring == {"a": True, "b": False}
+    # The surviving device keeps its counters object, not a reset one. The live
+    # poll task may have added readings before it was stopped, hence >=.
+    assert worker.stats["a"] is stats_a
+    assert stats_a.reading_count >= 7
+    assert worker.stats["b"].reading_count == 0
+    assert worker.restart_required is False
+    messages = [record.getMessage() for record in caplog.records]
+    assert "registry rebuilt: +['b'] -[] monitoring restored=['a']" in messages
+    await worker.close_amplifiers()
+
+
+@pytest.mark.asyncio
+async def test_rebuild_on_device_removal_stops_its_poll_task(tmp_path) -> None:
+    """A device removed at runtime leaves the registry and its poll task stops."""
+    worker = _make_worker(tmp_path)
+    await worker._build_amplifiers(make_settings({"a": make_device_settings(address=2), "b": make_device_settings(address=3)}))
+    assert worker.start_monitoring() == ["a", "b"]
+    removed_task = worker._poll_tasks["b"]
+
+    await _apply_runtime_settings(worker, make_settings({"a": make_device_settings(address=2)}))
+
+    assert set(worker.amplifiers) == {"a"}
+    assert "b" not in worker.amplifier_settings
+    assert set(worker.monitoring) == {"a"}
+    assert set(worker.stats) == {"a"}
+    assert set(worker._poll_tasks) == {"a"}
+    assert removed_task.cancelled() is True
+    assert worker.monitoring == {"a": True}
+    assert worker.restart_required is False
+    await worker.close_amplifiers()
+
+
+@pytest.mark.asyncio
+async def test_rebuild_is_serialized_on_the_registry_lock(tmp_path, monkeypatch) -> None:
+    """A second rebuild waits for the first: no close or construct interleaves."""
+    _GatedAmplifier.events = []
+    _GatedAmplifier.close_started = asyncio.Event()
+    _GatedAmplifier.close_gate = asyncio.Event()
+    _GatedAmplifier.read_started = None
+    _GatedAmplifier.read_gate = None
+    _GatedAmplifier.in_read = False
+    _GatedAmplifier.close_saw_read = []
+    register_fake_driver(monkeypatch, factory=_GatedAmplifier)
+
+    worker = _make_worker(tmp_path)
+    await worker._build_amplifiers(make_settings({"a": make_device_settings(address=2)}))
+    _GatedAmplifier.events.clear()
+    worker._startup_complete = True
+
+    worker._apply_settings(make_settings({"a": make_device_settings(address=2), "b": make_device_settings(address=3)}))
+    first = worker._rebuild_task
+    assert first is not None
+    await asyncio.wait_for(_GatedAmplifier.close_started.wait(), 2)
+
+    # The first rebuild is mid-close, holding the lock.
+    assert worker._registry_lock.locked() is True
+    events_while_closing = list(_GatedAmplifier.events)
+
+    worker._apply_settings(
+        make_settings(
+            {
+                "a": make_device_settings(address=2),
+                "b": make_device_settings(address=3),
+                "c": make_device_settings(address=4),
+            }
+        )
+    )
+    second = worker._rebuild_task
+    assert second is not None
+    assert second is not first
+    await asyncio.sleep(0.01)
+    assert second.done() is False
+    assert _GatedAmplifier.events == events_while_closing
+
+    _GatedAmplifier.close_gate.set()
+    await asyncio.gather(first, second)
+
+    assert worker._registry_lock.locked() is False
+    assert set(worker.amplifiers) == {"a", "b", "c"}
+    await worker.close_amplifiers()
+
+
+@pytest.mark.asyncio
+async def test_rebuild_stops_the_poll_task_before_closing_the_driver(tmp_path, monkeypatch) -> None:
+    """A rebuild cancels and awaits a live poll read before it closes the driver."""
+    _GatedAmplifier.events = []
+    _GatedAmplifier.close_started = None
+    _GatedAmplifier.close_gate = None
+    _GatedAmplifier.read_started = asyncio.Event()
+    _GatedAmplifier.read_gate = asyncio.Event()
+    _GatedAmplifier.in_read = False
+    _GatedAmplifier.close_saw_read = []
+    register_fake_driver(monkeypatch, factory=_GatedAmplifier)
+
+    worker = _make_worker(tmp_path)
+    await worker._build_amplifiers(make_settings({"a": make_device_settings(address=2)}))
+    worker._startup_complete = True
+    assert worker.start_monitoring("a") == ["a"]
+    await asyncio.wait_for(_GatedAmplifier.read_started.wait(), 2)
+    assert _GatedAmplifier.in_read is True
+
+    # The address changes, so the registry is rebuilt while the read is frozen
+    # inside ``read_data``.
+    task = await _apply_runtime_settings(worker, make_settings({"a": make_device_settings(address=3)}))
+
+    assert task is not None
+    # ``close`` ran only after the cancelled read unwound, never underneath it.
+    # The restarted poll task may already be inside a fresh read by now.
+    assert _GatedAmplifier.close_saw_read == [False]
+    await worker.close_amplifiers()
+
+
+@pytest.mark.asyncio
+async def test_rebuild_reports_a_driver_that_fails_to_construct(tmp_path, monkeypatch, caplog) -> None:
+    """A bad driver is logged and skipped; the worker and the other boards survive."""
+    register_fake_driver(monkeypatch, factory=_BrokenAddressAmplifier)
+    worker = _make_worker(tmp_path)
+    await worker._build_amplifiers(make_settings({"a": make_device_settings(address=2)}))
+    worker.stats["a"].reading_count = 3
+
+    with caplog.at_level(logging.ERROR):
+        task = await _apply_runtime_settings(
+            worker,
+            make_settings(
+                {
+                    "a": make_device_settings(address=2),
+                    "broken": make_device_settings(address=3),
+                }
+            ),
+        )
+
+    assert task is not None
+    assert set(worker.amplifiers) == {"a"}
+    assert "broken" not in worker.monitoring
+    assert worker.stats["a"].reading_count >= 3
+    assert worker.restart_required is False
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("Failed to construct amplifier 'broken'" in message for message in messages)
+
+    # The device map the registry was built from still records the failed device,
+    # so re-applying the same config is a no-op rather than another rebuild.
+    repeated = make_settings(
+        {
+            "a": make_device_settings(address=2),
+            "broken": make_device_settings(address=3),
+        }
+    )
+    worker._apply_settings(repeated)
+    assert worker._rebuild_task is task
+    await worker.close_amplifiers()
 
 
 @pytest.mark.asyncio
