@@ -1435,3 +1435,41 @@ async def test_stop_silences_the_board_after_the_switch_turns_off(tmp_path, trig
     await asyncio.sleep(0.1)
     assert amplifier.read_calls == reads
     await worker.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_stop_then_start_without_await_restarts_the_device(tmp_path) -> None:
+    """A cancelled task is forgotten at once, so an immediate restart wins.
+
+    The done callback that drops a task's record runs later on the loop. A stop
+    must therefore clear the record synchronously, or a legitimate double flip
+    (stop then start, no await between) would see the cancelled task as live,
+    refuse to start, and leave the device silently stopped.
+    """
+    worker = _make_worker(tmp_path)
+    settings = make_settings({"amp": make_device_settings(address=2)})
+    await worker._build_amplifiers(settings)
+    worker._startup_complete = True
+    assert worker.start_monitoring("amp") == ["amp"]
+    first = worker._poll_tasks["amp"]
+
+    assert worker.stop_monitoring("amp") == ["amp"]
+    # The old task is cancelled but has not run its done callback yet.
+    assert first.done() is False
+    assert worker.start_monitoring("amp") == ["amp"]
+    second = worker._poll_tasks["amp"]
+    assert second is not first
+
+    # The old task's late callback must not evict the new record.
+    await asyncio.gather(first, return_exceptions=True)
+    await asyncio.sleep(0)
+    assert first.cancelled() is True
+    assert worker._poll_tasks["amp"] is second
+    assert worker.monitoring["amp"] is True
+
+    # The same window through the switch: false then true, no await between.
+    worker._apply_settings(make_settings({"amp": make_device_settings(address=2)}, poll_enabled=False))
+    worker._apply_settings(settings)
+    assert worker.monitoring["amp"] is True
+    assert worker._poll_tasks["amp"] is not second
+    await worker.cleanup()
