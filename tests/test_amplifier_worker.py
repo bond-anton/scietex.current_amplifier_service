@@ -1334,3 +1334,104 @@ async def test_cleanup_cancels_poll_tasks_and_closes_drivers(tmp_path) -> None:
 
     await asyncio.gather(*tasks, return_exceptions=True)
     assert all(task.cancelled() for task in tasks)
+
+
+@pytest.mark.asyncio
+async def test_monitoring_start_during_a_rebuild_never_orphans_a_poll_task(tmp_path, monkeypatch) -> None:
+    """A start landing inside a rebuild must not leave an untracked poll loop.
+
+    ``monitoring:start`` tasks and a second settings apply run on the same loop,
+    so either can execute at any await point of ``_build_amplifiers``. A start
+    that lands while the outgoing drivers are being closed must poll the new
+    registry, or be absorbed by the rebuild's restore — never create a task that
+    ``_poll_tasks`` no longer holds, because every stop path iterates that map
+    and a task missing from it polls forever.
+    """
+    _GatedAmplifier.events = []
+    _GatedAmplifier.close_started = asyncio.Event()
+    _GatedAmplifier.close_gate = asyncio.Event()
+    _GatedAmplifier.read_started = None
+    _GatedAmplifier.read_gate = None
+    _GatedAmplifier.in_read = False
+    _GatedAmplifier.close_saw_read = []
+    register_fake_driver(monkeypatch, factory=_GatedAmplifier)
+
+    worker = _make_worker(tmp_path)
+    loops: dict[str, list[asyncio.Task[None]]] = {}
+    original_poll = worker._poll_amplifier
+
+    async def recording_poll(device: str) -> None:
+        task = asyncio.current_task()
+        assert task is not None
+        loops.setdefault(device, []).append(task)
+        await original_poll(device)
+
+    monkeypatch.setattr(worker, "_poll_amplifier", recording_poll)
+
+    await worker._build_amplifiers(make_settings({"amp": make_device_settings(address=2, poll_interval=0.01)}))
+    outgoing_amp = worker.amplifiers["amp"]
+    worker._startup_complete = True
+    assert worker.start_monitoring() == ["amp"]
+
+    # Adding a device queues a rebuild, which blocks inside the close of the
+    # outgoing driver — an await point on the worker's own loop.
+    worker._apply_settings(
+        make_settings(
+            {
+                "amp": make_device_settings(address=2, poll_interval=0.01),
+                "added": make_device_settings(address=3, poll_interval=0.01),
+            }
+        )
+    )
+    rebuild = worker._rebuild_task
+    assert rebuild is not None
+    await asyncio.wait_for(_GatedAmplifier.close_started.wait(), 2)
+
+    # A dispatched ``monitoring:start`` lands in the middle of that close.
+    worker.start_monitoring()
+
+    _GatedAmplifier.close_gate.set()
+    await rebuild
+
+    live = {device: [task for task in tasks if not task.done()] for device, tasks in loops.items()}
+    assert {device: len(tasks) for device, tasks in live.items()} == {"amp": 1, "added": 1}
+    monitored = {device for device, active in worker.monitoring.items() if active}
+    assert monitored == set(live)
+    assert set(worker._poll_tasks) == monitored
+
+    # Stopping the plan must silence every loop, the interleaved one included:
+    # the outgoing driver is only reachable through the very task that leaked.
+    worker.stop_monitoring()
+    await asyncio.sleep(0.02)
+    reads = outgoing_amp.read_calls + worker.amplifiers["amp"].read_calls
+    await asyncio.sleep(0.1)
+    assert outgoing_amp.read_calls + worker.amplifiers["amp"].read_calls == reads
+
+    await _wait_for(lambda: all(task.done() for tasks in loops.values() for task in tasks))
+    assert worker._poll_tasks == {}
+    assert worker.monitoring == {"amp": False, "added": False}
+    await worker.cleanup()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("trigger", ["poll_enabled_flip", "monitoring_stop"])
+async def test_stop_silences_the_board_after_the_switch_turns_off(tmp_path, trigger) -> None:
+    """After either stop path the driver sees no further reads."""
+    worker = _make_worker(tmp_path)
+    await worker._build_amplifiers(make_settings({"amp": make_device_settings(poll_interval=0.01)}))
+    worker._startup_complete = True
+    assert worker.start_monitoring() == ["amp"]
+    amplifier = worker.amplifiers["amp"]
+    await _wait_for(lambda: amplifier.read_calls >= 2)
+
+    if trigger == "poll_enabled_flip":
+        await _apply_runtime_settings(
+            worker, make_settings({"amp": make_device_settings(poll_interval=0.01)}, poll_enabled=False)
+        )
+    else:
+        assert worker.stop_monitoring() == ["amp"]
+
+    reads = amplifier.read_calls
+    await asyncio.sleep(0.1)
+    assert amplifier.read_calls == reads
+    await worker.cleanup()

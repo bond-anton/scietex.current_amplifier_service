@@ -167,7 +167,10 @@ class CurrentAmplifierWorker(ValkeyWorker):
         self._poll_flip_start_pending: bool = False
         self._amplifiers: dict[str, CurrentAmplifierProtocol] = {}
         self._amplifier_settings: dict[str, AmplifierDeviceSettings] = {}
-        self._monitoring: dict[str, bool] = {}
+        # The single record of the poll plan: a device is monitored exactly while
+        # its live task is here. ``monitoring`` derives from it rather than from
+        # a parallel flag dict, so the reported state cannot drift from the tasks
+        # that actually exist.
         self._poll_tasks: dict[str, asyncio.Task[None]] = {}
         self._connected: dict[str, bool] = {}
         self._stats: dict[str, AmplifierStats] = {}
@@ -233,8 +236,13 @@ class CurrentAmplifierWorker(ValkeyWorker):
 
     @property
     def monitoring(self) -> dict[str, bool]:
-        """Per-device poll-loop activity: True while a poll task is scheduled."""
-        return self._monitoring
+        """Per-device poll-loop activity: True while a poll task is running.
+
+        Derived from ``_poll_tasks``, never stored: a task that ends — cancelled
+        or crashed — stops counting at once, and no device can report monitoring
+        without a task behind it.
+        """
+        return {device: self._live_poll_task(device) is not None for device in self._amplifiers}
 
     @property
     def connected(self) -> dict[str, bool]:
@@ -365,11 +373,16 @@ class CurrentAmplifierWorker(ValkeyWorker):
     ) -> None:
         """(Re)build the board registry from the given settings.
 
-        Idempotent: existing poll tasks are cancelled and existing boards closed
-        before the registry is rebuilt. A board is instantiated but not
-        connected here — the driver opens its connection per read operation, so
-        an offline board does not block startup. Every registry dict is keyed by
-        the device id, which is also the readings-stream key segment.
+        The replacement registry is constructed first and swapped in with no
+        await in between, so a failure leaves the live registry untouched and no
+        code path can observe — or start a poll task against — a half-built one.
+        The outgoing poll tasks are cancelled and awaited before their drivers are
+        closed, so no close races a live read. A start that lands from the event
+        loop while the old drivers close records its task against the new
+        registry; the rebuild's monitoring restore is idempotent and keeps it.
+
+        Every registry dict is keyed by the device id, which is also the
+        readings-stream key segment.
 
         Args:
             settings: The authoritative settings to build from.
@@ -388,7 +401,44 @@ class CurrentAmplifierWorker(ValkeyWorker):
                 that does not satisfy `CurrentAmplifierProtocol`. Only with
                 ``tolerate_failures=False``; otherwise the device is skipped.
         """
-        await self.close_amplifiers()
+        amplifiers: dict[str, CurrentAmplifierProtocol] = {}
+        amplifier_settings: dict[str, AmplifierDeviceSettings] = {}
+        stats: dict[str, AmplifierStats] = {}
+        try:
+            for device_id, device in settings.devices.items():
+                try:
+                    amplifier = self._create_amplifier(device_id, device, settings.transport)
+                except Exception as exc:
+                    if not tolerate_failures:
+                        raise
+                    # A failed driver must degrade to "that device is missing"
+                    # rather than aborting the rebuild: the surviving boards keep
+                    # polling and the operator sees one ERROR per bad device.
+                    self.logger.error("Failed to construct amplifier %r: %s", device_id, exc)
+                    continue
+
+                amplifiers[device_id] = amplifier
+                amplifier_settings[device_id] = device
+                stats[device_id] = AmplifierStats()
+        except Exception:
+            # The live registry was not touched, but the drivers built so far
+            # are unreachable: close them rather than leak them to the failure.
+            for device_id, amplifier in amplifiers.items():
+                try:
+                    await amplifier.close()
+                except Exception as exc:
+                    self.logger.warning("Failed to close amplifier %r: %s", device_id, exc)
+            raise
+
+        # Swap without yielding: the records and the registry change in one
+        # synchronous step, so a poll task created from here on belongs to the
+        # new registry and can never be overwritten by the restore below.
+        retiring = self._cancel_poll_tasks()
+        retired = list(self._amplifiers.items())
+        self._amplifiers = amplifiers
+        self._amplifier_settings = amplifier_settings
+        self._connected = {device_id: False for device_id in amplifiers}
+        self._stats = stats
         # Startup adopts the settings it builds from, so the poll loop reads the
         # failure threshold and the stream retention from here rather than from
         # the module defaults.
@@ -396,29 +446,14 @@ class CurrentAmplifierWorker(ValkeyWorker):
             self._settings = settings
         self._registry_transport = settings.transport
         self._registry_devices = dict(settings.devices)
-        self._amplifiers = {}
-        self._amplifier_settings = {}
-        self._monitoring = {}
-        self._connected = {}
-        self._stats = {}
 
-        for device_id, device in settings.devices.items():
+        if retiring:
+            await asyncio.gather(*retiring, return_exceptions=True)
+        for device_id, amplifier in retired:
             try:
-                amplifier = self._create_amplifier(device_id, device, settings.transport)
+                await amplifier.close()
             except Exception as exc:
-                if not tolerate_failures:
-                    raise
-                # A failed driver must degrade to "that device is missing"
-                # rather than aborting the rebuild: the surviving boards keep
-                # polling and the operator sees one ERROR per bad device.
-                self.logger.error("Failed to construct amplifier %r: %s", device_id, exc)
-                continue
-
-            self._amplifiers[device_id] = amplifier
-            self._amplifier_settings[device_id] = device
-            self._monitoring[device_id] = False
-            self._connected[device_id] = False
-            self._stats[device_id] = AmplifierStats()
+                self.logger.warning("Failed to close amplifier %r: %s", device_id, exc)
 
     def _create_amplifier(
         self, device_id: str, device: AmplifierDeviceSettings, transport: AmplifierTransportSettings
@@ -553,37 +588,35 @@ class CurrentAmplifierWorker(ValkeyWorker):
     async def close_amplifiers(self) -> None:
         """Cancel all poll tasks and close every board, swallowing close errors.
 
-        Used by both ``cleanup`` and the idempotent rebuild in
-        ``_build_amplifiers``. A close error is logged and swallowed so a
-        teardown failure never aborts shutdown or a rebuild.
+        Used by ``cleanup``. Poll tasks are cancelled and awaited before the
+        drivers close, so no close races a live read; a close error is logged and
+        swallowed so a teardown failure never aborts shutdown.
         """
-        for device, task in list(self._poll_tasks.items()):
-            task.cancel()
-            self._monitoring[device] = False
-            self._connected[device] = False
-        self._poll_tasks.clear()
+        retiring = self._cancel_poll_tasks()
+        if retiring:
+            await asyncio.gather(*retiring, return_exceptions=True)
         for device, amplifier in list(self._amplifiers.items()):
             try:
                 await amplifier.close()
             except Exception as exc:
                 self.logger.warning("Failed to close amplifier %r: %s", device, exc)
 
-    async def _stop_poll_tasks(self) -> None:
-        """Cancel every poll task and wait for it to unwind before a rebuild.
+    def _cancel_poll_tasks(self) -> list[asyncio.Task[None]]:
+        """Cancel and forget every recorded poll task, returning them to await.
 
-        Cancelling alone only schedules the cancellation: the task may still be
-        inside ``read_data`` when a rebuild closes the driver under it. Awaited
-        here so no close ever races a live read.
+        Synchronous on purpose: cancelling and clearing the record happens
+        without a yield, so no caller can observe a task that is still recorded
+        but no longer owned, or a record pointing at a task about to be replaced.
         """
-        tasks = []
+        tasks: list[asyncio.Task[None]] = []
         for device, task in list(self._poll_tasks.items()):
-            task.cancel()
-            self._monitoring[device] = False
-            self._connected[device] = False
-            tasks.append(task)
+            if not task.done():
+                task.cancel()
+                tasks.append(task)
+            if device in self._connected:
+                self._connected[device] = False
         self._poll_tasks.clear()
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
+        return tasks
 
     def _apply_settings(self, settings: CurrentAmplifierServiceSettings) -> None:
         """Apply merged current amplifier settings (sync hook, invoked inline).
@@ -729,20 +762,30 @@ class CurrentAmplifierWorker(ValkeyWorker):
             self._poll_flip_start_pending = False
             previous_devices = set(self._amplifier_settings)
             previous_stats = dict(self._stats)
-            previous_monitoring = {device for device, active in self._monitoring.items() if active}
+            previous_monitoring = {device for device in self._poll_tasks if self._live_poll_task(device) is not None}
             previous_transport = self._registry_transport
             previous_registry_devices = dict(self._registry_devices)
+            # Take the poll plan down before the rebuild: a task started by the
+            # flip that scheduled it polls the outgoing registry, and a rebuild
+            # that fails must not leave a poll plan running against a
+            # half-applied change. A start landing from the event loop during
+            # this await is recorded and polls the outgoing registry; the swap
+            # in ``_build_amplifiers`` cancels it, and the restore below
+            # re-creates it against the new registry.
+            retiring = self._cancel_poll_tasks()
+            if retiring:
+                await asyncio.gather(*retiring, return_exceptions=True)
             try:
-                await self._stop_poll_tasks()
-                # ``_build_amplifiers`` closes the old drivers itself, after the
-                # tasks above are gone, so no close races a live read.
+                # ``_build_amplifiers`` cancels and awaits the outgoing poll
+                # tasks before it closes their drivers, then swaps in the new
+                # registry in one synchronous step.
                 await self._build_amplifiers(settings, tolerate_failures=True, adopt_settings=False)
             except Exception as exc:
-                # The rebuild stopped short after closing the old registry and
-                # `_build_amplifiers` had already recorded the new map, so put
-                # the old one back: a later apply must retry the change. The
-                # autostart mark is cleared too: a failed rebuild must not leave
-                # it to start polling right after the rollback.
+                # A failed rebuild may already have recorded its map (a partial
+                # implementation, or a construction that recorded before
+                # raising), so restore the old one: a later apply must retry the
+                # change. The autostart mark is cleared too: a failed rebuild
+                # must not leave it to start polling right after the rollback.
                 self._poll_flip_start_pending = False
                 self._registry_transport = previous_transport
                 self._registry_devices = previous_registry_devices
@@ -801,12 +844,34 @@ class CurrentAmplifierWorker(ValkeyWorker):
         for candidate in self._devices(device):
             if not self._amplifier_settings[candidate].poll:
                 continue
-            if self._monitoring[candidate]:
-                continue
-            self._monitoring[candidate] = True
-            self._poll_tasks[candidate] = asyncio.get_running_loop().create_task(self._poll_amplifier(candidate))
-            affected.append(candidate)
+            if self._start_poll_task(candidate):
+                affected.append(candidate)
         return affected
+
+    def _start_poll_task(self, device: str) -> bool:
+        """Create and record the device's poll task; the only creation site.
+
+        The record is written in the same synchronous step as the ``create_task``
+        call, and a live task is never replaced, so a poll task cannot exist
+        without being reachable from ``_poll_tasks`` — the very map every stop
+        path iterates.
+        """
+        if self._live_poll_task(device) is not None:
+            return False
+        task = asyncio.get_running_loop().create_task(self._poll_amplifier(device))
+        self._poll_tasks[device] = task
+        task.add_done_callback(lambda done, device=device: self._forget_poll_task(device, done))
+        return True
+
+    def _forget_poll_task(self, device: str, task: asyncio.Task[None]) -> None:
+        """Drop a finished task's record; a newer task's record is left alone."""
+        if self._poll_tasks.get(device) is task:
+            self._poll_tasks.pop(device, None)
+
+    def _live_poll_task(self, device: str) -> asyncio.Task[None] | None:
+        """The device's running poll task, or `None` when it is not polling."""
+        task = self._poll_tasks.get(device)
+        return task if task is not None and not task.done() else None
 
     def stop_monitoring(self, device: str | None = None) -> list[str]:
         """Cancel the poll task for the selected device(s), returning affected ids.
@@ -818,10 +883,8 @@ class CurrentAmplifierWorker(ValkeyWorker):
         affected: list[str] = []
         for candidate in self._devices(device):
             task = self._poll_tasks.pop(candidate, None)
-            if task is not None:
+            if task is not None and not task.done():
                 task.cancel()
-            if self._monitoring.get(candidate):
-                self._monitoring[candidate] = False
                 self._connected[candidate] = False
                 affected.append(candidate)
         return affected

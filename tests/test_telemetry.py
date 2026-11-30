@@ -110,7 +110,7 @@ async def test_devices_keyed_by_device_id_with_state_precedence(tmp_path) -> Non
     healthy.last_state = _sample_state(feedback_resistor_ohm=1_000_000.0, boost_gain=3.0)
     healthy.last_reading_at = reading_at
     healthy.reading_count = 7
-    worker._monitoring["b"] = True
+    assert worker.start_monitoring("b") == ["b"]
     worker._connected["b"] = True
 
     failing = worker.stats["a"]
@@ -220,10 +220,10 @@ async def test_device_state_order_error_monitoring_ok_idle(tmp_path) -> None:
 
     worker.stats["error"].last_state = state
     worker.stats["error"].consecutive_failures = 1
-    worker._monitoring["error"] = True
+    assert worker.start_monitoring("error") == ["error"]
     worker._connected["error"] = True
 
-    worker._monitoring["monitoring"] = True
+    assert worker.start_monitoring("monitoring") == ["monitoring"]
 
     worker.stats["ok"].last_state = state
     worker._connected["ok"] = True
@@ -239,7 +239,8 @@ async def test_device_state_order_error_monitoring_ok_idle(tmp_path) -> None:
     assert telemetry.state == "running"
 
     # A configured worker with no poll task reports the idle service badge.
-    worker._monitoring = {device: False for device in worker.monitoring}
+    worker.stop_monitoring()
+    assert worker.monitoring == dict.fromkeys(worker.monitoring, False)
     assert build_telemetry(worker).state == "idle"
 
     await worker.close_amplifiers()
@@ -254,7 +255,7 @@ async def test_msgpack_roundtrip_preserves_the_wire_contract(tmp_path) -> None:
     stats.last_state = _sample_state()
     stats.last_reading_at = reading_at
     stats.reading_count = 2
-    worker._monitoring["a"] = True
+    assert worker.start_monitoring("a") == ["a"]
     worker._connected["a"] = True
 
     telemetry = build_telemetry(worker)
