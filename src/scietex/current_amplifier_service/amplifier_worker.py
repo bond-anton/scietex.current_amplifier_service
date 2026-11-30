@@ -154,6 +154,17 @@ class CurrentAmplifierWorker(ValkeyWorker):
     def __init__(self, config: ValkeyWorkerConfig | None = None, *, client_factory=None, theme=None) -> None:
         super().__init__(config, client_factory=client_factory, theme=theme)
         self._settings: CurrentAmplifierServiceSettings | None = None
+        # The last ``poll_enabled`` value the hook applied. A runtime flip is an
+        # action (start/stop the poll plan), not a field the poll loop re-reads,
+        # so the previous value must survive the store of the settings that
+        # replace it. ``None`` until settings are first applied.
+        self._applied_poll_enabled: bool | None = None
+        # One-shot: the rebuild scheduled by this apply must start the whole
+        # permitted poll plan, not only what was running before. Set only when
+        # the apply both flips ``poll_enabled`` on and changes the registry; a
+        # plain flip is already reconciled by the hook, and an unrelated rebuild
+        # must leave manually stopped devices stopped.
+        self._poll_flip_start_pending: bool = False
         self._amplifiers: dict[str, CurrentAmplifierProtocol] = {}
         self._amplifier_settings: dict[str, AmplifierDeviceSettings] = {}
         self._monitoring: dict[str, bool] = {}
@@ -581,9 +592,14 @@ class CurrentAmplifierWorker(ValkeyWorker):
         from the final merged settings. At runtime the fields the poll loop
         reads live (thresholds, retention) are stored directly; a change to the
         device map or the transport is applied by scheduling a registry rebuild
-        on the running loop. The hook stays synchronous so the config-apply
-        handler is not blocked, and the rebuild itself is awaitable through
-        ``_rebuild_task``.
+        on the running loop. ``poll_enabled`` is the exception among the
+        live-applied fields: it gates starting and stopping poll tasks, so a
+        flip is reconciled here before the early return for an unchanged
+        registry. When a structural change is queued too, the rebuild starts the
+        whole permitted plan only if the apply that scheduled it turned
+        ``poll_enabled`` on; otherwise it restores only what was running. The
+        hook stays synchronous so the config-apply handler is not blocked, and
+        the rebuild itself is awaitable through ``_rebuild_task``.
 
         The framework's ``_restart_required_fields`` only inspects core
         settings, so this service tracks its own restart-required state; it is
@@ -591,16 +607,43 @@ class CurrentAmplifierWorker(ValkeyWorker):
         """
         if not self._startup_complete:
             self._settings = settings
+            self._applied_poll_enabled = settings.poll_enabled
             self.logger.info("Stored current amplifier settings for startup")
             return
+        # The tracked value is the authority; the fallback covers a startup
+        # that only adopted settings through ``_build_amplifiers``. Either way
+        # it is read before ``_settings`` is overwritten below.
+        previous_poll_enabled = self._applied_poll_enabled
+        if previous_poll_enabled is None and self._settings is not None:
+            previous_poll_enabled = self._settings.poll_enabled
         # Store the incoming settings here rather than in the rebuild: the
         # rebuild reads the settings to build from ``self._settings`` under the
         # lock, so the latest apply must be visible even while an earlier
         # rebuild is still queued or running.
         self._settings = settings
+        self._applied_poll_enabled = settings.poll_enabled
+        # Before the registry check: a pure flip leaves the registry unchanged,
+        # and must still start or stop the poll plan. When a structural change
+        # is also queued, the rebuild restores what was monitoring and starts
+        # the whole plan only if this apply turned the switch on (see the
+        # one-shot mark below).
+        if previous_poll_enabled is not None and previous_poll_enabled != settings.poll_enabled:
+            self._reconcile_poll_enabled(settings.poll_enabled)
         if not self._registry_change_required(settings):
+            # No rebuild will run to consume a pending autostart; a rebuild
+            # queued earlier would now skip because the settings match the
+            # built registry.
+            self._poll_flip_start_pending = False
             self.logger.info("Current amplifier settings applied; the amplifier registry is unchanged")
             return
+        # A rebuild is scheduled. Mark it for a full start only when this apply
+        # turned the service-wide switch on; a superseding apply with the same
+        # switch on keeps an already pending mark, so the newest rebuild still
+        # honours the flip.
+        if not settings.poll_enabled:
+            self._poll_flip_start_pending = False
+        elif previous_poll_enabled is not None and previous_poll_enabled != settings.poll_enabled:
+            self._poll_flip_start_pending = True
         # The hook contract is synchronous, so the rebuild is scheduled rather
         # than awaited: the caller (the config-apply handler) returns at once and
         # the rebuild runs under ``_registry_lock``. If no loop is running,
@@ -610,6 +653,24 @@ class CurrentAmplifierWorker(ValkeyWorker):
         self._rebuild_task = task
         self._rebuild_tasks.add(task)
         task.add_done_callback(self._rebuild_tasks.discard)
+
+    def _reconcile_poll_enabled(self, enabled: bool) -> None:
+        """Start or stop the whole poll plan after a live ``poll_enabled`` flip.
+
+        ``start_monitoring`` still honours the per-device ``poll`` flag and skips
+        devices already polling, so enabling only starts what is permitted and
+        not running. ``stop_monitoring`` cancels without awaiting, the same
+        accepted path the monitoring task handler uses. Nothing is logged when
+        the plan was already in the requested state.
+        """
+        if enabled:
+            affected = self.start_monitoring(None)
+            if affected:
+                self.logger.info("monitoring started for %s after poll_enabled=true", sorted(affected))
+        else:
+            affected = self.stop_monitoring(None)
+            if affected:
+                self.logger.info("monitoring stopped for %s after poll_enabled=false", sorted(affected))
 
     def _registry_change_required(self, settings: CurrentAmplifierServiceSettings) -> bool:
         """Whether ``settings`` differs from the live registry in a rebuilt field.
@@ -633,7 +694,10 @@ class CurrentAmplifierWorker(ValkeyWorker):
         awaited before the drivers are closed, stats of devices that survive by
         id are carried over, and monitoring is restarted for exactly the devices
         that were monitoring before, subject to the same rules as the boot
-        autostart (``poll_enabled`` and the per-device ``poll`` flag).
+        autostart (``poll_enabled`` and the per-device ``poll`` flag). When the
+        apply that scheduled this rebuild also flipped ``poll_enabled`` on, the
+        whole permitted plan is started after the restore, so devices that were
+        not permitted before the flip join it too.
 
         A single device that fails to construct is logged at ERROR and left out
         of the registry; only a failure of the rebuild as a whole marks the
@@ -652,9 +716,17 @@ class CurrentAmplifierWorker(ValkeyWorker):
                 # The current settings match the built registry: the apply that
                 # queued this rebuild was reverted before it ran, so tearing the
                 # registry down to rebuild it identically would drop every poll
-                # task for nothing.
+                # task for nothing. No rebuild remains to consume a pending
+                # autostart, so drop it rather than let it fire later.
+                self._poll_flip_start_pending = False
                 self.logger.info("registry rebuild skipped: the current settings match the built registry")
                 return
+            # Consume the one-shot autostart mark while the lock is held: a
+            # superseded rebuild returned above and left it for the newer one,
+            # which reads the newest settings. ``start_monitoring`` still gates
+            # on ``poll_enabled``, so a mark left over a later flip-off is inert.
+            start_poll_plan = self._poll_flip_start_pending and settings.poll_enabled
+            self._poll_flip_start_pending = False
             previous_devices = set(self._amplifier_settings)
             previous_stats = dict(self._stats)
             previous_monitoring = {device for device, active in self._monitoring.items() if active}
@@ -668,7 +740,10 @@ class CurrentAmplifierWorker(ValkeyWorker):
             except Exception as exc:
                 # The rebuild stopped short after closing the old registry and
                 # `_build_amplifiers` had already recorded the new map, so put
-                # the old one back: a later apply must retry the change.
+                # the old one back: a later apply must retry the change. The
+                # autostart mark is cleared too: a failed rebuild must not leave
+                # it to start polling right after the rollback.
+                self._poll_flip_start_pending = False
                 self._registry_transport = previous_transport
                 self._registry_devices = previous_registry_devices
                 self._restart_required = True
@@ -683,6 +758,14 @@ class CurrentAmplifierWorker(ValkeyWorker):
             restored: list[str] = []
             for device in sorted(previous_monitoring & set(self._amplifier_settings)):
                 restored.extend(self.start_monitoring(device))
+            # The restore loop only resumes what was monitoring before. A flip
+            # of ``poll_enabled`` in the scheduling apply makes every permitted
+            # device eligible, so start the whole plan once after the restore:
+            # idempotent for the devices just restored, and it starts the ones
+            # the flip adds. Without a flip, a device the operator stopped stays
+            # stopped.
+            if start_poll_plan:
+                self.start_monitoring(None)
             self._restart_required = False
             self.logger.info(
                 "registry rebuilt: +%s -%s monitoring restored=%s",

@@ -834,6 +834,223 @@ async def test_live_field_change_needs_no_registry_rebuild(tmp_path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_poll_enabled_flip_starts_monitoring_live(tmp_path, caplog) -> None:
+    """``poll_enabled=false -> true`` starts the poll plan without a rebuild."""
+    worker = _make_worker(tmp_path)
+    await worker._build_amplifiers(make_settings({"amp": make_device_settings()}, poll_enabled=False))
+    worker._startup_complete = True
+    assert worker._poll_tasks == {}
+
+    with caplog.at_level(logging.INFO):
+        task = await _apply_runtime_settings(worker, make_settings({"amp": make_device_settings()}, poll_enabled=True))
+
+    assert task is None
+    assert worker.monitoring == {"amp": True}
+    assert set(worker._poll_tasks) == {"amp"}
+    messages = [record.getMessage() for record in caplog.records]
+    assert "monitoring started for ['amp'] after poll_enabled=true" in messages
+    await worker.close_amplifiers()
+
+
+@pytest.mark.asyncio
+async def test_poll_enabled_flip_stops_monitoring_live(tmp_path, caplog) -> None:
+    """``poll_enabled=true -> false`` cancels the running poll tasks at once."""
+    worker = _make_worker(tmp_path)
+    await worker._build_amplifiers(make_settings({"amp": make_device_settings()}))
+    assert worker.start_monitoring() == ["amp"]
+    poll_task = worker._poll_tasks["amp"]
+    worker._startup_complete = True
+
+    with caplog.at_level(logging.INFO):
+        task = await _apply_runtime_settings(worker, make_settings({"amp": make_device_settings()}, poll_enabled=False))
+
+    assert task is None
+    assert worker._poll_tasks == {}
+    assert worker.monitoring == {"amp": False}
+    await asyncio.sleep(0)
+    assert poll_task.cancelled() is True
+    messages = [record.getMessage() for record in caplog.records]
+    assert "monitoring stopped for ['amp'] after poll_enabled=false" in messages
+
+
+@pytest.mark.asyncio
+async def test_reapplying_poll_enabled_leaves_the_poll_task_untouched(tmp_path) -> None:
+    """An unrelated apply with the same ``poll_enabled`` does not churn the task."""
+    worker = _make_worker(tmp_path)
+    await worker._build_amplifiers(make_settings({"amp": make_device_settings()}))
+    assert worker.start_monitoring() == ["amp"]
+    poll_task = worker._poll_tasks["amp"]
+    worker._startup_complete = True
+
+    task = await _apply_runtime_settings(worker, make_settings({"amp": make_device_settings()}, failure_threshold=5))
+
+    assert task is None
+    assert worker._poll_tasks["amp"] is poll_task
+    assert worker.monitoring == {"amp": True}
+    await worker.close_amplifiers()
+
+
+@pytest.mark.asyncio
+async def test_poll_enabled_flip_respects_the_per_device_poll_flag(tmp_path) -> None:
+    """Enabling the plan live still skips a device with ``poll=false``."""
+    worker = _make_worker(tmp_path)
+    await worker._build_amplifiers(
+        make_settings(
+            {
+                "polled": make_device_settings(address=2, poll=True),
+                "on_demand": make_device_settings(address=3, poll=False),
+            },
+            poll_enabled=False,
+        )
+    )
+    worker._startup_complete = True
+
+    await _apply_runtime_settings(
+        worker,
+        make_settings(
+            {
+                "polled": make_device_settings(address=2, poll=True),
+                "on_demand": make_device_settings(address=3, poll=False),
+            },
+            poll_enabled=True,
+        ),
+    )
+
+    assert worker.monitoring == {"polled": True, "on_demand": False}
+    assert set(worker._poll_tasks) == {"polled"}
+    await worker.close_amplifiers()
+
+
+@pytest.mark.asyncio
+async def test_poll_enabled_flip_and_device_add_start_both_devices(tmp_path) -> None:
+    """A flip bundled with a device addition polls the restored and the new device."""
+    worker = _make_worker(tmp_path)
+    await worker._build_amplifiers(make_settings({"amp": make_device_settings(address=2)}, poll_enabled=False))
+    worker._startup_complete = True
+
+    task = await _apply_runtime_settings(
+        worker,
+        make_settings(
+            {
+                "amp": make_device_settings(address=2),
+                "added": make_device_settings(address=3),
+            },
+            poll_enabled=True,
+        ),
+    )
+
+    assert task is not None
+    assert set(worker.amplifiers) == {"amp", "added"}
+    assert worker.monitoring == {"amp": True, "added": True}
+    assert set(worker._poll_tasks) == {"amp", "added"}
+    await worker.close_amplifiers()
+
+
+@pytest.mark.asyncio
+async def test_rebuild_without_a_flip_keeps_a_manually_stopped_device_stopped(tmp_path) -> None:
+    """An unrelated rebuild restores only what was running, never an explicit stop."""
+    worker = _make_worker(tmp_path)
+    await worker._build_amplifiers(
+        make_settings(
+            {
+                "a": make_device_settings(address=2),
+                "b": make_device_settings(address=3),
+            }
+        )
+    )
+    assert worker.start_monitoring() == ["a", "b"]
+    assert worker.stop_monitoring("b") == ["b"]
+    worker._startup_complete = True
+
+    task = await _apply_runtime_settings(
+        worker,
+        make_settings(
+            {
+                "a": make_device_settings(address=2),
+                "b": make_device_settings(address=3),
+                "c": make_device_settings(address=4),
+            },
+            failure_threshold=5,
+        ),
+    )
+
+    assert task is not None
+    assert worker.monitoring == {"a": True, "b": False, "c": False}
+    assert set(worker._poll_tasks) == {"a"}
+    assert worker._poll_flip_start_pending is False
+    await worker.close_amplifiers()
+
+
+@pytest.mark.asyncio
+async def test_poll_enabled_flip_off_and_device_add_leave_nothing_polling(tmp_path) -> None:
+    """Turning the plan off in an apply that also rebuilds stops every device."""
+    worker = _make_worker(tmp_path)
+    await worker._build_amplifiers(make_settings({"amp": make_device_settings(address=2)}))
+    assert worker.start_monitoring() == ["amp"]
+    worker._startup_complete = True
+
+    task = await _apply_runtime_settings(
+        worker,
+        make_settings(
+            {
+                "amp": make_device_settings(address=2),
+                "added": make_device_settings(address=3),
+            },
+            poll_enabled=False,
+        ),
+    )
+
+    assert task is not None
+    assert set(worker.amplifiers) == {"amp", "added"}
+    assert worker.monitoring == {"amp": False, "added": False}
+    assert worker._poll_tasks == {}
+    assert worker._poll_flip_start_pending is False
+    await worker.close_amplifiers()
+
+
+@pytest.mark.asyncio
+async def test_poll_enabled_flip_after_a_failed_rebuild_leaves_no_poll_tasks(tmp_path, monkeypatch, caplog) -> None:
+    """A flip bundled with a failed rebuild rolls back and leaves nothing polling."""
+    worker = _make_worker(tmp_path)
+    await worker._build_amplifiers(make_settings({"amp": make_device_settings(address=2)}, poll_enabled=False))
+    worker._startup_complete = True
+    previous_transport = worker._registry_transport
+    previous_devices = dict(worker._registry_devices)
+
+    async def failing_build(settings, **_kwargs):
+        # Match the real failure point: ``_build_amplifiers`` records the new
+        # map before it can raise, so the rollback has to restore the old one.
+        worker._registry_transport = settings.transport
+        worker._registry_devices = dict(settings.devices)
+        raise RuntimeError("rebuild failed")
+
+    monkeypatch.setattr(worker, "_build_amplifiers", failing_build)
+
+    with caplog.at_level(logging.ERROR):
+        task = await _apply_runtime_settings(
+            worker,
+            make_settings(
+                {
+                    "amp": make_device_settings(address=2),
+                    "added": make_device_settings(address=3),
+                },
+                poll_enabled=True,
+            ),
+        )
+
+    assert task is not None
+    assert worker.restart_required is True
+    assert worker._applied_poll_enabled is True
+    assert worker._registry_transport is previous_transport
+    assert worker._registry_devices == previous_devices
+    assert worker._poll_tasks == {}
+    assert "added" not in worker._poll_tasks
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("Failed to rebuild the amplifier registry" in message for message in messages)
+    await worker.close_amplifiers()
+
+
+@pytest.mark.asyncio
 async def test_rebuild_on_device_add_keeps_stats_and_monitoring(tmp_path, caplog) -> None:
     """A device added at runtime joins the registry without re-creating the worker."""
     worker = _make_worker(tmp_path)
@@ -852,6 +1069,7 @@ async def test_rebuild_on_device_add_keeps_stats_and_monitoring(tmp_path, caplog
     assert set(worker.amplifiers) == {"a", "b"}
     assert worker.amplifier_settings["b"].address == 3
     assert worker.monitoring == {"a": True, "b": False}
+    assert set(worker._poll_tasks) == {"a"}
     # The surviving device keeps its counters object, not a reset one. The live
     # poll task may have added readings before it was stopped, hence >=.
     assert worker.stats["a"] is stats_a
