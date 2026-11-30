@@ -77,6 +77,21 @@ MAX_BACKOFF_FACTOR: float = 10.0
 #: ``MAX_BACKOFF_FACTOR``, so a long outage stays clamped instead of overflowing.
 _MAX_BACKOFF_EXPONENT: int = 8
 
+#: Multiplier applied to a device's poll interval to bound how long a stop waits
+#: for the cancelled loop to unwind. A cancellation that lands inside a
+#: pymodbus request is converted to an ordinary error, so the loop only notices
+#: the popped record at its next ownership check, one iteration later.
+POLL_STOP_GRACE_FACTOR: float = 2.0
+
+#: Floor for that bound, so a short-interval device still gets real time to
+#: unwind instead of a scheduler tick.
+MIN_POLL_STOP_GRACE: float = 5.0
+
+#: Grace given after a second cancellation to a loop that outlived the first
+#: bound. The second cancellation lands between iterations, where asyncio
+#: delivers it as a real ``CancelledError``.
+SECOND_CANCEL_GRACE: float = 1.0
+
 
 class AmplifierStats(msgspec.Struct):
     """Per-board counters accumulated by the poll loop.
@@ -126,6 +141,17 @@ def _accepts_keyword(driver: type, name: str) -> bool:
         or (parameter.name == name and parameter.kind is not inspect.Parameter.POSITIONAL_ONLY)
         for parameter in parameters
     )
+
+
+def _consume_task_outcome(task: asyncio.Task[None]) -> None:
+    """Retrieve a finished task's exception so asyncio does not report it as lost.
+
+    A stop does not care how the loop ended: one that died from a read error is
+    as dead as one that was cancelled. ``exception()`` raises
+    ``CancelledError`` for a cancelled task, which is why that case is excluded.
+    """
+    if task.done() and not task.cancelled():
+        task.exception()
 
 
 class CurrentAmplifierWorker(ValkeyWorker):
@@ -430,10 +456,12 @@ class CurrentAmplifierWorker(ValkeyWorker):
                     self.logger.warning("Failed to close amplifier %r: %s", device_id, exc)
             raise
 
-        # Swap without yielding: the records and the registry change in one
+        # Detach without yielding: the records and the registry change in one
         # synchronous step, so a poll task created from here on belongs to the
-        # new registry and can never be overwritten by the restore below.
-        retiring = self._cancel_poll_tasks()
+        # new registry and can never be overwritten by the restore below. The
+        # detached tasks are awaited after the swap; their records are gone, so
+        # a loop that swallowed the cancellation exits at its ownership check.
+        retiring = self._detach_poll_tasks()
         retired = list(self._amplifiers.items())
         self._amplifiers = amplifiers
         self._amplifier_settings = amplifier_settings
@@ -448,7 +476,7 @@ class CurrentAmplifierWorker(ValkeyWorker):
         self._registry_devices = dict(settings.devices)
 
         if retiring:
-            await asyncio.gather(*retiring, return_exceptions=True)
+            await self._await_poll_tasks(retiring)
         for device_id, amplifier in retired:
             try:
                 await amplifier.close()
@@ -588,35 +616,83 @@ class CurrentAmplifierWorker(ValkeyWorker):
     async def close_amplifiers(self) -> None:
         """Cancel all poll tasks and close every board, swallowing close errors.
 
-        Used by ``cleanup``. Poll tasks are cancelled and awaited before the
-        drivers close, so no close races a live read; a close error is logged and
-        swallowed so a teardown failure never aborts shutdown.
+        Used by ``cleanup``. Poll tasks are cancelled and their death is awaited
+        before the drivers close, so no close races a live read; a close error
+        is logged and swallowed so a teardown failure never aborts shutdown.
         """
-        retiring = self._cancel_poll_tasks()
-        if retiring:
-            await asyncio.gather(*retiring, return_exceptions=True)
+        await self._cancel_poll_tasks()
         for device, amplifier in list(self._amplifiers.items()):
             try:
                 await amplifier.close()
             except Exception as exc:
                 self.logger.warning("Failed to close amplifier %r: %s", device, exc)
 
-    def _cancel_poll_tasks(self) -> list[asyncio.Task[None]]:
+    def _detach_poll_tasks(self) -> list[tuple[str, asyncio.Task[None], float]]:
         """Cancel and forget every recorded poll task, returning them to await.
 
-        Synchronous on purpose: cancelling and clearing the record happens
-        without a yield, so no caller can observe a task that is still recorded
-        but no longer owned, or a record pointing at a task about to be replaced.
+        Synchronous on purpose: popping the records, cancelling the tasks and
+        marking the devices disconnected happen without a yield, so no caller
+        can observe a task that is still recorded but no longer owned, or a
+        record pointing at a task about to be replaced. The popped record is
+        also what makes a loop that swallowed the cancellation exit at its next
+        ownership check.
+
+        Each entry carries the device id and the bounded grace derived from
+        that device's poll interval, ready for ``_await_poll_tasks``.
         """
-        tasks: list[asyncio.Task[None]] = []
+        retiring: list[tuple[str, asyncio.Task[None], float]] = []
         for device, task in list(self._poll_tasks.items()):
-            if not task.done():
-                task.cancel()
-                tasks.append(task)
             if device in self._connected:
                 self._connected[device] = False
+            if task.done():
+                continue
+            settings = self._amplifier_settings.get(device)
+            interval = settings.poll_interval if settings is not None else 0.0
+            timeout = max(POLL_STOP_GRACE_FACTOR * interval, MIN_POLL_STOP_GRACE)
+            task.cancel()
+            retiring.append((device, task, timeout))
         self._poll_tasks.clear()
-        return tasks
+        return retiring
+
+    async def _cancel_poll_tasks(self) -> None:
+        """Stop every poll task and confirm that each one actually died.
+
+        ``cancel()`` alone is not a sound stop primitive: a library may convert
+        the cancellation into an ordinary exception, which the poll loop catches
+        as a read failure, leaving a task alive with no record left to stop it.
+        The records are popped first (``_detach_poll_tasks``), then the death of
+        every task is awaited with a bound derived from its poll interval. A
+        survivor is cancelled again and given a short grace; one still alive
+        after that is reported at ERROR, and the ownership check keeps it away
+        from the driver.
+        """
+        await self._await_poll_tasks(self._detach_poll_tasks())
+
+    async def _await_poll_tasks(self, retiring: list[tuple[str, asyncio.Task[None], float]]) -> None:
+        """Await the death of every detached poll task, escalating once per survivor."""
+        await asyncio.gather(*(self._await_poll_task(device, task, timeout) for device, task, timeout in retiring))
+
+    async def _await_poll_task(self, device: str, task: asyncio.Task[None], timeout: float) -> None:
+        """Wait ``timeout`` for one detached poll task, then cancel it again once."""
+        _, pending = await asyncio.wait({task}, timeout=timeout)
+        if not pending:
+            _consume_task_outcome(task)
+            return
+        self.logger.warning(
+            "Poll task for amplifier %r survived cancellation for %.1f s; cancelling again",
+            device,
+            timeout,
+        )
+        task.cancel()
+        _, pending = await asyncio.wait({task}, timeout=SECOND_CANCEL_GRACE)
+        if pending:
+            self.logger.error(
+                "Poll task for amplifier %r is still alive after a second cancellation; "
+                "it will exit at its next ownership check without reading the driver",
+                device,
+            )
+            return
+        _consume_task_outcome(task)
 
     def _apply_settings(self, settings: CurrentAmplifierServiceSettings) -> None:
         """Apply merged current amplifier settings (sync hook, invoked inline).
@@ -772,9 +848,7 @@ class CurrentAmplifierWorker(ValkeyWorker):
             # this await is recorded and polls the outgoing registry; the swap
             # in ``_build_amplifiers`` cancels it, and the restore below
             # re-creates it against the new registry.
-            retiring = self._cancel_poll_tasks()
-            if retiring:
-                await asyncio.gather(*retiring, return_exceptions=True)
+            await self._cancel_poll_tasks()
             try:
                 # ``_build_amplifiers`` cancels and awaits the outgoing poll
                 # tasks before it closes their drivers, then swaps in the new
@@ -925,8 +999,14 @@ class CurrentAmplifierWorker(ValkeyWorker):
         backs off like any other failure but does not clear ``_connected``, so a
         healthy board behind a busy gateway is not reported as disconnected.
 
-        The task is expected to be stopped by cancellation
-        (``stop_monitoring``/``cleanup``), not by returning.
+        The task is expected to be stopped by the caller, not by returning:
+        ``stop_monitoring``/``cleanup`` pop the device's record synchronously, so
+        every iteration begins by checking that this task still owns the device.
+        A loop whose record is gone returns before its next driver call, even
+        when the driver swallowed the cancellation — pymodbus converts a
+        cancellation that lands inside a request into an ordinary exception
+        (``"Request cancelled outside library."``), which the read-failure branch
+        below would otherwise treat as a retry.
 
         There is no connect stage: the EBIC driver opens its connection once per
         operation, so the loop reads directly.
@@ -935,9 +1015,17 @@ class CurrentAmplifierWorker(ValkeyWorker):
         amplifier_settings = self._amplifier_settings.get(device)
         if amplifier is None or amplifier_settings is None:
             return
+        task = asyncio.current_task()
         while True:
+            # The record is the ownership token: a stop pops it synchronously,
+            # so identity is authoritative even if the cancellation was
+            # swallowed. This check precedes every driver call.
+            if self._poll_tasks.get(device) is not task:
+                return
             try:
                 state = await amplifier.read_data()
+            except asyncio.CancelledError:
+                raise
             except Exception as exc:
                 # `connected` means "the board is answering". A single failed
                 # read is not enough to report the board as gone — an RS485

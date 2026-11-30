@@ -89,6 +89,37 @@ class _GatedAmplifier(_FakeAmplifier):
         await super().close()
 
 
+class _CancelSwallowingAmplifier(_FakeAmplifier):
+    """A driver that reports a cancelled request as an ordinary read error.
+
+    This mirrors pymodbus's ``TransactionManager.execute``: a cancellation that
+    lands while a request is outstanding is re-raised as
+    ``ModbusIOException("Request cancelled outside library.")``, so the poll
+    loop sees a plain ``Exception`` and is no longer being cancelled. ``gate``
+    keeps every read in flight so a test can cancel inside one, and
+    ``read_tasks`` records which task attempted each read.
+    """
+
+    def __init__(self, con_params=None, address: int = 2, label: str = "EBIC", logger=None) -> None:
+        super().__init__(con_params=con_params, address=address, label=label, logger=logger)
+        self.gate = asyncio.Event()
+        self.read_tasks: list[asyncio.Task] = []
+        self.swallow_cancellation = True
+
+    async def read_data(self) -> AmplifierState:
+        task = asyncio.current_task()
+        assert task is not None
+        self.read_tasks.append(task)
+        self.read_calls += 1
+        try:
+            await self.gate.wait()
+        except asyncio.CancelledError as exc:
+            if self.swallow_cancellation:
+                raise Exception("Request cancelled outside library.") from exc
+            raise
+        return self.state
+
+
 class _BrokenAddressAmplifier(_FakeAmplifier):
     """A fake driver whose constructor fails for one board address."""
 
@@ -152,6 +183,30 @@ async def _apply_runtime_settings(
     if task is not None:
         await task
     return task
+
+
+def _start_recorded_poll(worker: CurrentAmplifierWorker, device: str) -> asyncio.Task[None]:
+    """Run the poll loop as its owning task, recorded like ``_start_poll_task`` does.
+
+    The loop treats its entry in ``_poll_tasks`` as an ownership token, so a
+    direct invocation in a test must register the task exactly as production
+    does. Creating and recording without an await in between means the loop
+    cannot run before its record exists.
+    """
+    task = asyncio.create_task(worker._poll_amplifier(device))
+    worker._poll_tasks[device] = task
+    task.add_done_callback(lambda done, device=device: worker._forget_poll_task(device, done))
+    return task
+
+
+async def _drain_poll_task(amplifier: _CancelSwallowingAmplifier, task: asyncio.Task[None]) -> None:
+    """Kill a poll loop a regression left alive, so a failed test still cleans up."""
+    if task.done():
+        return
+    amplifier.swallow_cancellation = False
+    amplifier.gate.set()
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
 
 
 @pytest.mark.asyncio
@@ -482,7 +537,7 @@ async def test_poll_loop_publishes_one_reading_per_iteration(tmp_path, monkeypat
     monkeypatch.setattr(worker, "_sleep", cancel_after_one)
 
     with pytest.raises(asyncio.CancelledError):
-        await worker._poll_amplifier("a")
+        await _start_recorded_poll(worker, "a")
 
     assert len(client.calls) == 1
     key, values, options = client.calls[0]
@@ -558,8 +613,8 @@ async def test_failure_of_one_device_does_not_stop_another(tmp_path, monkeypatch
 
     monkeypatch.setattr(worker, "_sleep", short_sleep)
 
-    task_a = asyncio.create_task(worker._poll_amplifier("a"))
-    task_b = asyncio.create_task(worker._poll_amplifier("b"))
+    task_a = _start_recorded_poll(worker, "a")
+    task_b = _start_recorded_poll(worker, "b")
     try:
         await _wait_for(lambda: worker.stats["a"].reading_count >= 1 and worker.stats["b"].reading_count >= 1)
         assert worker.connected["a"] is True
@@ -610,7 +665,7 @@ async def test_poll_loop_recovers_after_failed_reads(tmp_path, monkeypatch) -> N
 
     monkeypatch.setattr(worker, "_sleep", short_sleep)
 
-    task = asyncio.create_task(worker._poll_amplifier("a"))
+    task = _start_recorded_poll(worker, "a")
     try:
         await _wait_for(lambda: worker.stats["a"].consecutive_failures >= 2)
         assert worker.connected["a"] is False
@@ -649,7 +704,7 @@ async def test_failed_polls_back_off_exponentially_and_reset_on_success(tmp_path
     monkeypatch.setattr(worker, "_sleep", record)
 
     with pytest.raises(asyncio.CancelledError):
-        await worker._poll_amplifier("a")
+        await _start_recorded_poll(worker, "a")
 
     assert delays == [
         pytest.approx(2 * interval),
@@ -693,7 +748,7 @@ async def test_gateway_busy_backs_off_without_marking_the_device_disconnected(tm
     monkeypatch.setattr(worker, "_sleep", record)
 
     with pytest.raises(asyncio.CancelledError):
-        await worker._poll_amplifier("a")
+        await _start_recorded_poll(worker, "a")
 
     assert worker.stats["a"].consecutive_failures == 3
     assert worker.stats["a"].error_count == 3
@@ -792,7 +847,7 @@ async def test_on_demand_read_of_a_poll_false_device_still_works(tmp_path, monke
     monkeypatch.setattr(worker, "_sleep", cancel_after_one)
 
     with pytest.raises(asyncio.CancelledError):
-        await worker._poll_amplifier("on_demand")
+        await _start_recorded_poll(worker, "on_demand")
 
     assert worker.stats["on_demand"].reading_count == 1
     assert [key for key, _, _ in client.calls] == [
@@ -1473,3 +1528,103 @@ async def test_stop_then_start_without_await_restarts_the_device(tmp_path) -> No
     assert worker.monitoring["amp"] is True
     assert worker._poll_tasks["amp"] is not second
     await worker.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_stop_silences_a_loop_whose_driver_swallowed_the_cancellation(tmp_path, monkeypatch) -> None:
+    """A cancellation turned into a read error must not keep the loop polling.
+
+    pymodbus converts a cancellation that lands inside an outstanding request
+    into ``ModbusIOException("Request cancelled outside library.")``. The fake
+    driver reproduces that deterministically: the cancelled read raises a plain
+    ``Exception``. The stop still wins because ``_poll_tasks`` no longer holds
+    the loop, so the loop exits at its next ownership check.
+    """
+    register_fake_driver(monkeypatch, factory=_CancelSwallowingAmplifier)
+    worker = _make_worker(tmp_path)
+    await worker._build_amplifiers(make_settings({"amp": make_device_settings(poll_interval=0.005)}))
+    worker._startup_complete = True
+    amplifier = worker.amplifiers["amp"]
+    assert worker.start_monitoring("amp") == ["amp"]
+    task = worker._poll_tasks["amp"]
+    await _wait_for(lambda: len(amplifier.read_tasks) == 1)
+
+    try:
+        assert worker.stop_monitoring("amp") == ["amp"]
+        reads_at_stop = amplifier.read_calls
+
+        # Enough time for the loop to finish its error branch, sleep one
+        # interval and reach another read, if it were still polling.
+        await asyncio.sleep(0.1)
+
+        assert amplifier.read_calls == reads_at_stop
+        assert task.done() is True
+    finally:
+        await _drain_poll_task(amplifier, task)
+        await worker.close_amplifiers()
+
+
+@pytest.mark.asyncio
+async def test_immediate_stop_then_start_leaves_one_read_timeline(tmp_path, monkeypatch) -> None:
+    """Stop then start with no await leaves one live loop and one read timeline.
+
+    The old loop is cancelled inside its read, where the fake turns the
+    cancellation into an ordinary error; without an ownership check it would
+    wake, poll again, and double the read timeline. Its one in-flight read is
+    the last read it may make.
+    """
+    register_fake_driver(monkeypatch, factory=_CancelSwallowingAmplifier)
+    worker = _make_worker(tmp_path)
+    await worker._build_amplifiers(make_settings({"amp": make_device_settings(poll_interval=0.005)}))
+    worker._startup_complete = True
+    amplifier = worker.amplifiers["amp"]
+    assert worker.start_monitoring("amp") == ["amp"]
+    first = worker._poll_tasks["amp"]
+    await _wait_for(lambda: len(amplifier.read_tasks) == 1)
+
+    try:
+        assert worker.stop_monitoring("amp") == ["amp"]
+        assert worker.start_monitoring("amp") == ["amp"]
+        second = worker._poll_tasks["amp"]
+        assert second is not first
+
+        # The retired loop reports the error and exits at the ownership check;
+        # only its in-flight read appears in the timeline.
+        await asyncio.wait_for(asyncio.shield(first), 2)
+        assert first.done() is True
+        assert amplifier.read_tasks.count(first) == 1
+
+        # Let the new loop run; every further read belongs to it alone.
+        reads_before = amplifier.read_calls
+        amplifier.gate.set()
+        await _wait_for(lambda: amplifier.read_calls >= reads_before + 2)
+        assert set(amplifier.read_tasks[reads_before:]) == {second}
+    finally:
+        await _drain_poll_task(amplifier, first)
+        await worker.close_amplifiers()
+
+
+@pytest.mark.asyncio
+async def test_cancel_poll_tasks_leaves_no_live_task_for_the_device(tmp_path, monkeypatch) -> None:
+    """``_cancel_poll_tasks`` returns only once the retired loop is dead."""
+    register_fake_driver(monkeypatch, factory=_CancelSwallowingAmplifier)
+    worker = _make_worker(tmp_path)
+    await worker._build_amplifiers(make_settings({"amp": make_device_settings(poll_interval=0.005)}))
+    worker._startup_complete = True
+    assert worker.start_monitoring("amp") == ["amp"]
+    amplifier = worker.amplifiers["amp"]
+    task = worker._poll_tasks["amp"]
+    await _wait_for(lambda: len(amplifier.read_tasks) == 1)
+
+    try:
+        await worker._cancel_poll_tasks()
+
+        assert task.done() is True
+        assert worker._poll_tasks == {}
+        assert worker.monitoring == {"amp": False}
+        reads_at_stop = amplifier.read_calls
+        await asyncio.sleep(0.05)
+        assert amplifier.read_calls == reads_at_stop
+    finally:
+        await _drain_poll_task(amplifier, task)
+        await worker.close_amplifiers()
