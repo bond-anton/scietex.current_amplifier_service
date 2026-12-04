@@ -79,6 +79,7 @@ def test_device_defaults_mirror_the_plugin() -> None:
     assert device.poll is True
     assert device.poll_interval == 1.0
     assert device.relay_settle_s is None
+    assert device.bias_compensation_source == "dac"
 
 
 def test_service_defaults_mirror_the_plugin() -> None:
@@ -309,6 +310,20 @@ def test_device_relay_settle_must_be_non_negative() -> None:
     """A negative relay settle window is meaningless."""
     with pytest.raises(msgspec.ValidationError, match="relay_settle_s must be non-negative"):
         msgspec.convert(_service(_device(relay_settle_s=-0.001)), CurrentAmplifierServiceSettings)
+
+
+def test_device_bias_compensation_source_roundtrips() -> None:
+    """The desired relay source survives YAML and defaults to the DAC."""
+    settings = msgspec.convert(_service(_device(bias_compensation_source="manual")), CurrentAmplifierServiceSettings)
+
+    assert settings.devices["dev0"].bias_compensation_source == "manual"
+    assert msgspec.yaml.decode(msgspec.yaml.encode(settings), type=CurrentAmplifierServiceSettings) == settings
+
+
+def test_device_bias_compensation_source_rejects_an_unknown_value() -> None:
+    """Only the two board sources are accepted."""
+    with pytest.raises(msgspec.ValidationError):
+        msgspec.convert(_service(_device(bias_compensation_source="potentiometer")), CurrentAmplifierServiceSettings)
 
 
 def test_empty_device_id_is_rejected() -> None:

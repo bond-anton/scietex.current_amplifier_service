@@ -881,27 +881,31 @@ class AmplifierControlHandler(TaskHandler):
             if invalid is not None:
                 return invalid
 
-        try:
-            await command.apply(amplifier, request)
-        except Exception as exc:
-            return self._fail(device, _command_failure(task, device, exc, stage="write"))
-
-        state: AmplifierState | None = None
-        readback_error: str | None = None
-        if command.read_back:
+        # The startup restore writes the same relays; the per-device lock keeps
+        # a command and the restore from interleaving their transitions. It is
+        # always taken before the HAL's internal write lock, never after.
+        async with self._worker.device_lock(device):
             try:
-                state = await amplifier.read_data()
+                await command.apply(amplifier, request)
             except Exception as exc:
-                # WHY: the write already landed, so retrying the task would
-                # replay a duplicate hardware transition. Report the write as
-                # applied and keep the read failure as diagnostic data.
-                readback_error = f"{type(exc).__name__}: {exc}"
-                self.logger.warning(
-                    "%s on amplifier %r wrote successfully but the read-back failed: %s",
-                    task,
-                    device,
-                    readback_error,
-                )
+                return self._fail(device, _command_failure(task, device, exc, stage="write"))
+
+            state: AmplifierState | None = None
+            readback_error: str | None = None
+            if command.read_back:
+                try:
+                    state = await amplifier.read_data()
+                except Exception as exc:
+                    # WHY: the write already landed, so retrying the task would
+                    # replay a duplicate hardware transition. Report the write as
+                    # applied and keep the read failure as diagnostic data.
+                    readback_error = f"{type(exc).__name__}: {exc}"
+                    self.logger.warning(
+                        "%s on amplifier %r wrote successfully but the read-back failed: %s",
+                        task,
+                        device,
+                        readback_error,
+                    )
 
         response = AmplifierCommandResponse(
             device=device,

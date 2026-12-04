@@ -30,12 +30,14 @@ import asyncio
 import inspect
 import logging
 from datetime import datetime, timezone
+from enum import Enum
 from typing import Any, cast
 
 import msgspec
 from glide import ConnectionError as GlideConnectionError
 from glide import ExpirySet, ExpiryType, RequestError
 from glide import TimeoutError as GlideTimeoutError
+from scietex.hal.current_amplifier.base import BiasCompensationSource
 from scietex.hal.current_amplifier.base.data import AmplifierState
 from scietex.hal.current_amplifier.base.protocol import CurrentAmplifierProtocol
 from scietex.hal.current_amplifier.registry import ENTRY_POINT_GROUP, resolve_driver
@@ -91,6 +93,40 @@ MIN_POLL_STOP_GRACE: float = 5.0
 #: bound. The second cancellation lands between iterations, where asyncio
 #: delivers it as a real ``CancelledError``.
 SECOND_CANCEL_GRACE: float = 1.0
+
+#: How many failed startup-relay writes log at WARNING and increment the error
+#: counter. The failure that reaches this count logs once at ERROR; later
+#: attempts retry at DEBUG without touching the counters. The pending scope is
+#: never dropped, because the enabling relays may still be on.
+RESTORE_MAX_ATTEMPTS: int = 3
+
+
+class _RestoreScope(Enum):
+    """How much of the startup relay state a generation still has to apply.
+
+    ``FULL`` is a cold start or a newly added board: both enabling relays are
+    forced off first and only then is the source driven to the configured
+    value, so the node is disconnected before the DAC takes over.
+    ``SOURCE_ONLY`` is a live change of ``bias_compensation_source`` on an
+    existing board: only the selector is touched, so a running measurement
+    keeps its bias.
+    """
+
+    FULL = "full"
+    SOURCE_ONLY = "source_only"
+
+
+def _supports(amplifier: object, path: str) -> bool:
+    """Whether the driver's capability tree advertises the dotted ``path``.
+
+    A missing capability tree or field counts as unsupported.
+    """
+    node: Any = amplifier
+    for part in path.split("."):
+        if node is None:
+            return False
+        node = getattr(node, part, None)
+    return bool(node)
 
 
 class AmplifierStats(msgspec.Struct):
@@ -218,6 +254,23 @@ class CurrentAmplifierWorker(ValkeyWorker):
         # so shutdown can cancel one that a later apply has superseded.
         self._rebuild_task: asyncio.Task[None] | None = None
         self._rebuild_tasks: set[asyncio.Task[None]] = set()
+        # Startup relay restoration, armed per registry generation. A pending
+        # scope is consumed by the first successful contact with the board: the
+        # poll loop applies it after a read, while a board outside the poll plan
+        # gets one one-shot task. ``_restore_attempts`` counts failed writes in
+        # that generation; it never drops the pending scope, and past
+        # ``RESTORE_MAX_ATTEMPTS`` retries continue silently at DEBUG so a
+        # permanently failing board does not warn or inflate its error counter
+        # at the poll rate.
+        self._restore_pending: dict[str, _RestoreScope] = {}
+        self._restore_attempts: dict[str, int] = {}
+        self._restore_tasks: set[asyncio.Task[None]] = set()
+        # One lock per device id, shared by the poll loop's restore and the
+        # control handler. It serialises a command's write+read-back against the
+        # startup restore so the two cannot interleave relay transitions. It is
+        # never replaced (only lazily created), so a handler that looked a lock
+        # up keeps holding the same object across registry rebuilds.
+        self._device_locks: dict[str, asyncio.Lock] = {}
         # Startup guard: the config apply hook runs both during
         # ``super().initialize()`` (L2/L3 delivery, where ``initialize`` itself
         # builds the registry) and at runtime (where a device-map or transport
@@ -298,6 +351,20 @@ class CurrentAmplifierWorker(ValkeyWorker):
         """
         return self._settings
 
+    def device_lock(self, device: str) -> asyncio.Lock:
+        """The lock serialising relay writes for one device.
+
+        Both the startup restore and the control handler take it around their
+        write sequence, always before the HAL's own ``_write_lock``. The same
+        object is returned for the same id and is never replaced, so a caller
+        may hold a reference across a registry rebuild.
+        """
+        lock = self._device_locks.get(device)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._device_locks[device] = lock
+        return lock
+
     def _failure_threshold(self) -> int:
         """Consecutive failed reads before a board is reported as disconnected.
 
@@ -372,6 +439,15 @@ class CurrentAmplifierWorker(ValkeyWorker):
             resumed = self.start_monitoring(None)
             if resumed:
                 self.logger.info("monitoring resumed for %s", sorted(resumed))
+        # A board outside the poll plan (``poll=false`` or ``poll_enabled=false``)
+        # is never contacted by a loop, so its startup restore needs one explicit
+        # pass. Polled boards consume their pending scope on the first read.
+        pending = sorted(self._restore_pending)
+        if pending:
+            self.logger.info("Startup relay state will be restored for %s", pending)
+        unpolled = [device for device in pending if self._live_poll_task(device) is None]
+        if unpolled:
+            self._schedule_restore_unpolled(unpolled)
         return True
 
     async def cleanup(self) -> None:
@@ -387,6 +463,15 @@ class CurrentAmplifierWorker(ValkeyWorker):
             task.cancel()
         self._rebuild_tasks.clear()
         self._rebuild_task = None
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def _cancel_restore_tasks(self) -> None:
+        """Cancel one-shot restore passes of the current or a retired generation."""
+        tasks = [task for task in self._restore_tasks if not task.done()]
+        for task in tasks:
+            task.cancel()
+        self._restore_tasks.clear()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
 
@@ -456,6 +541,45 @@ class CurrentAmplifierWorker(ValkeyWorker):
                     self.logger.warning("Failed to close amplifier %r: %s", device_id, exc)
             raise
 
+        # Arm the startup restore for this generation. A cold start or a newly
+        # added board gets the full safe state; a live change of the selector
+        # alone only re-drives the selector, so a running measurement keeps its
+        # bias. Any other settings change (a relabel, a poll interval) must not
+        # touch a relay at all, which is why it assigns no new scope — but an
+        # unconsumed scope from the previous generation is carried over, so a
+        # failed restore does not silently lose the "enables off" guarantee
+        # across a rebuild. The carried failure count survives too, keeping the
+        # attempt cap tied to the generation rather than to a rebuild.
+        if self._startup_complete:
+            previous_settings = self._amplifier_settings
+            previous_pending = self._restore_pending
+            previous_attempts = self._restore_attempts
+            restore_pending: dict[str, _RestoreScope] = {}
+            restore_attempts: dict[str, int] = {}
+            for device_id, device in amplifier_settings.items():
+                previous = previous_settings.get(device_id)
+                if previous is None:
+                    restore_pending[device_id] = _RestoreScope.FULL
+                elif previous.bias_compensation_source != device.bias_compensation_source:
+                    # A source change must not downgrade an unconsumed FULL:
+                    # the enables may still be on, so keep the full safe state
+                    # and its failure history. Without a pending FULL the
+                    # selector alone is touched, as before.
+                    if previous_pending.get(device_id) is _RestoreScope.FULL:
+                        restore_pending[device_id] = _RestoreScope.FULL
+                        if device_id in previous_attempts:
+                            restore_attempts[device_id] = previous_attempts[device_id]
+                    else:
+                        restore_pending[device_id] = _RestoreScope.SOURCE_ONLY
+                elif device_id in previous_pending:
+                    restore_pending[device_id] = previous_pending[device_id]
+                    if device_id in previous_attempts:
+                        restore_attempts[device_id] = previous_attempts[device_id]
+        else:
+            restore_pending = {device_id: _RestoreScope.FULL for device_id in amplifier_settings}
+            restore_attempts = {}
+        await self._cancel_restore_tasks()
+
         # Detach without yielding: the records and the registry change in one
         # synchronous step, so a poll task created from here on belongs to the
         # new registry and can never be overwritten by the restore below. The
@@ -467,6 +591,8 @@ class CurrentAmplifierWorker(ValkeyWorker):
         self._amplifier_settings = amplifier_settings
         self._connected = {device_id: False for device_id in amplifiers}
         self._stats = stats
+        self._restore_pending = restore_pending
+        self._restore_attempts = restore_attempts
         # Startup adopts the settings it builds from, so the poll loop reads the
         # failure threshold and the stream retention from here rather than from
         # the module defaults.
@@ -616,10 +742,12 @@ class CurrentAmplifierWorker(ValkeyWorker):
     async def close_amplifiers(self) -> None:
         """Cancel all poll tasks and close every board, swallowing close errors.
 
-        Used by ``cleanup``. Poll tasks are cancelled and their death is awaited
-        before the drivers close, so no close races a live read; a close error
-        is logged and swallowed so a teardown failure never aborts shutdown.
+        Used by ``cleanup``. Poll tasks and one-shot restore passes are cancelled
+        and their death is awaited before the drivers close, so no close races a
+        live read; a close error is logged and swallowed so a teardown failure
+        never aborts shutdown.
         """
+        await self._cancel_restore_tasks()
         await self._cancel_poll_tasks()
         for device, amplifier in list(self._amplifiers.items()):
             try:
@@ -883,6 +1011,12 @@ class CurrentAmplifierWorker(ValkeyWorker):
             # stopped.
             if start_poll_plan:
                 self.start_monitoring(None)
+            # A newly added board that the restored plan does not poll (because
+            # it is ``poll=false`` or the plan did not include it yet) still gets
+            # its safe state once.
+            unpolled = [device for device in sorted(self._restore_pending) if self._live_poll_task(device) is None]
+            if unpolled:
+                self._schedule_restore_unpolled(unpolled)
             self._restart_required = False
             self.logger.info(
                 "registry rebuilt: +%s -%s monitoring restored=%s",
@@ -986,6 +1120,173 @@ class CurrentAmplifierWorker(ValkeyWorker):
         # down for long enough, and anything past the cap is clamped anyway.
         return min(base * 2.0 ** min(excess, _MAX_BACKOFF_EXPONENT), base * MAX_BACKOFF_FACTOR)
 
+    def _schedule_restore_unpolled(self, devices: list[str]) -> None:
+        """Run one restore pass for boards the poll plan does not contact."""
+        if not devices:
+            return
+        task = asyncio.get_running_loop().create_task(self._restore_unpolled(devices))
+        self._restore_tasks.add(task)
+        task.add_done_callback(self._restore_tasks.discard)
+
+    async def _restore_unpolled(self, devices: list[str]) -> None:
+        """Apply the pending startup state once to boards outside the poll plan.
+
+        A board excluded by ``poll=false`` or ``poll_enabled=false`` has no loop
+        to consume its pending scope, so startup drives it once here. A failed
+        read is a failed read: the scope stays pending and the worker keeps
+        running, exactly as a polled board would keep its pending scope.
+        """
+        for device in devices:
+            if self._restore_pending.get(device) is None:
+                continue
+            amplifier = self._amplifiers.get(device)
+            if amplifier is None:
+                continue
+            self.logger.info("Amplifier %r is outside the poll plan; applying startup relay state once", device)
+            try:
+                state = await amplifier.read_data()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self._record_error(device, exc, "read")
+                continue
+            stats = self._stats.get(device)
+            if stats is not None:
+                stats.last_error = None
+            await self._apply_restore(device, state)
+
+    async def _apply_restore(self, device: str, state: AmplifierState) -> AmplifierState:
+        """Apply the device's pending startup relay state, returning the state to publish.
+
+        The desired selector is the configured ``bias_compensation_source``. A
+        ``FULL`` scope first opens both enabling relays — DC bias, then input
+        compensation — and only then switches the selector, so the node is
+        disconnected from its sources before the DAC takes over; switching the
+        selector first would let a stale DAC level drive a still-closed bias or
+        compensation relay for the duration of the remaining writes. A
+        ``SOURCE_ONLY`` scope (an operator changing the selector on a running
+        setup) touches the selector alone and leaves the enables as they are.
+
+        The passed snapshot is only a hint: it was read before ``device_lock``
+        was acquired, so a control command may have flipped an enable in
+        between. The state is therefore read again under the lock and every
+        decision uses that snapshot — a restore must never switch the selector
+        on the strength of a stale "already off". The extra read costs once per
+        registry generation because the scope is consumed on the first success.
+
+        Only differences are written, so a board that already matches produces
+        zero bus writes. The snapshot is refreshed after any write so the
+        caller's stats and published reading describe what the board now
+        reports.
+
+        A failure is contained: the poll loop must not die because a relay
+        transition (or the under-lock read) failed. The pending scope is never
+        dropped, so a board that keeps failing is retried on every contact. The
+        first ``RESTORE_MAX_ATTEMPTS`` failures increment the error counters and
+        log at WARNING; the failure that reaches the cap logs once at ERROR;
+        later attempts continue quietly at DEBUG without inflating
+        ``stats.error_count``. Any failure also attempts one fresh read, so the
+        next published snapshot reflects any relay that did transition before
+        the failure.
+        """
+        scope = self._restore_pending.get(device)
+        if scope is None:
+            return state
+        amplifier = self._amplifiers.get(device)
+        settings = self._amplifier_settings.get(device)
+        if amplifier is None or settings is None:
+            self._restore_pending.pop(device, None)
+            return state
+
+        async with self.device_lock(device):
+            # A rebuild may have swapped the registry while this call waited on
+            # the lock; acting on the retired driver would be a write the new
+            # registry never sees. Another contact may also have consumed the
+            # scope first.
+            if self._amplifiers.get(device) is not amplifier or self._restore_pending.get(device) is None:
+                return state
+            changes: list[str] = []
+            try:
+                # The caller's snapshot predates this lock: a command may have
+                # flipped an enable while the restore waited. Re-read so the
+                # skip decisions below reflect the board as it is now.
+                state = await amplifier.read_data()
+                if scope is _RestoreScope.FULL:
+                    # SAFETY: open both sources before switching the selector,
+                    # so a stale DAC level cannot drive a still-closed relay.
+                    if state.dc_bias_enabled is not False and _supports(amplifier, "capabilities.dc_bias.enabled.write"):
+                        await amplifier.set_dc_bias(False)
+                        changes.append("dc_bias on->off")
+                    if state.input_compensation_enabled is not False and _supports(
+                        amplifier, "capabilities.input_compensation.enabled.write"
+                    ):
+                        await amplifier.set_input_compensation(False)
+                        changes.append("input_compensation on->off")
+                desired = settings.bias_compensation_source
+                if _supports(amplifier, "capabilities.bias_compensation_source.access.write"):
+                    current = state.bias_compensation_source
+                    if current is None or current.value != desired:
+                        previous = current.value if current is not None else "unknown"
+                        await amplifier.set_bias_compensation_source(BiasCompensationSource(desired))
+                        changes.append(f"source {previous}->{desired}")
+                else:
+                    self.logger.warning(
+                        "Amplifier %r does not support bias compensation source; startup relay state left unchanged",
+                        device,
+                    )
+                if changes:
+                    state = await amplifier.read_data()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                attempts = self._restore_attempts.get(device, 0) + 1
+                self._restore_attempts[device] = attempts
+                stats = self._stats.get(device)
+                if attempts <= RESTORE_MAX_ATTEMPTS:
+                    if stats is not None:
+                        stats.error_count += 1
+                        stats.last_error = str(exc)
+                    if attempts == RESTORE_MAX_ATTEMPTS:
+                        self.logger.error(
+                            "Startup relay state for amplifier %r reached %d failed attempts; continuing to retry: %s",
+                            device,
+                            attempts,
+                            exc,
+                        )
+                    else:
+                        self.logger.warning(
+                            "Failed to restore startup relay state for amplifier %r (attempt %d/%d): %s",
+                            device,
+                            attempts,
+                            RESTORE_MAX_ATTEMPTS,
+                            exc,
+                        )
+                else:
+                    self.logger.debug(
+                        "Failed to restore startup relay state for amplifier %r (attempt %d): %s",
+                        device,
+                        attempts,
+                        exc,
+                    )
+                # The scope stays pending: the enables may still be on until a
+                # later contact succeeds, so abandoning it would lose the
+                # "relays off" guarantee.
+                try:
+                    return await amplifier.read_data()
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    # WHY: the read is diagnostic only; the pre-write snapshot
+                    # is no worse than the previous behaviour.
+                    return state
+            self._restore_pending.pop(device, None)
+            self._restore_attempts.pop(device, None)
+            if changes:
+                self.logger.info("Startup relay state applied for amplifier %r: %s", device, ", ".join(changes))
+            else:
+                self.logger.info("Startup relay state for amplifier %r already matches config", device)
+            return state
+
     async def _poll_amplifier(self, device: str) -> None:
         """Poll one device forever: read, publish, repeat.
 
@@ -1043,10 +1344,15 @@ class CurrentAmplifierWorker(ValkeyWorker):
             stats = self._stats[device]
             stats.consecutive_failures = 0
             stats.reading_count += 1
+            stats.last_error = None
+            # The first successful contact of a generation restores the startup
+            # relay state; a reconnect afterwards has no pending scope and is
+            # therefore a pure read. Clearing the last error first keeps a
+            # restore failure recorded by the call below.
+            state = await self._apply_restore(device, state)
             now = datetime.now(timezone.utc)
             stats.last_state = state
             stats.last_reading_at = now
-            stats.last_error = None
             await self._publish_reading(device, state, now)
 
             await self._sleep(amplifier_settings.poll_interval)

@@ -23,6 +23,7 @@ a `msgspec.ValidationError`.
 """
 
 from pathlib import Path
+from typing import Literal
 
 import msgspec
 
@@ -169,6 +170,14 @@ class AmplifierDeviceSettings(msgspec.Struct, frozen=True, forbid_unknown_fields
     ``relay_settle_s`` is worker-only and constructor-only: it is forwarded to
     the driver only when set and only if the driver accepts the keyword. ``None``
     leaves the driver's own default (8 ms) in place.
+
+    ``bias_compensation_source`` is the one *desired* hardware state the service
+    restores at startup; every other relay-backed value is read from the board.
+    It defaults to ``"dac"`` rather than ``"manual"`` because ``manual`` is the
+    power-on state after a board is reflashed or loses power, while the service
+    drives these channels from the DAC. Restoring the power-on default would
+    leave the DAC disconnected and the bias/compensation node driven by the
+    front-panel potentiometers.
     """
 
     driver: str = "ebic_modbus_v1"
@@ -177,6 +186,7 @@ class AmplifierDeviceSettings(msgspec.Struct, frozen=True, forbid_unknown_fields
     poll: bool = True
     poll_interval: float = 1.0
     relay_settle_s: float | None = None
+    bias_compensation_source: Literal["manual", "dac"] = "dac"
 
 
 class CurrentAmplifierServiceSettings(msgspec.Struct, frozen=True, forbid_unknown_fields=True):

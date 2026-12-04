@@ -8,11 +8,13 @@ it.
 from __future__ import annotations
 
 import logging
+from typing import Literal
 from uuid import uuid4
 
 import msgspec
 from scietex.hal.current_amplifier.base.capabilities import (
     Access,
+    BiasCompensationSource,
     BoostCapabilities,
     CompensationCapabilities,
     CurrentAmplifierCapabilities,
@@ -38,10 +40,11 @@ FAKE_DRIVER_NAME = "ebic_modbus_v1"
 #: `_FakeTcpAmplifier` through the same registry path as the serial fake.
 FAKE_TCP_DRIVER_NAME = "ebic_modbus_tcp_v1"
 
-#: The capability tree of the EBIC v1.0 board: the four implemented writes
-#: (feedback resistor, boost gain, DC bias, input compensation), no filters, no
-#: selectable bandwidth and no output inversion. `dc_bias.level` and
-#: `input_compensation.level` stay read/write-off, matching the board.
+#: The capability tree of the EBIC v1.0 board: the five implemented writes
+#: (feedback resistor, boost gain, DC bias, input compensation, bias source), no
+#: filters, no selectable bandwidth and no output inversion.
+#: `dc_bias.level` and `input_compensation.level` stay read/write-off, matching
+#: the board.
 FULL_CAPABILITIES = CurrentAmplifierCapabilities(
     preamp=PreampCapabilities(
         feedback_resistor=SelectableCapabilities(
@@ -68,6 +71,10 @@ FULL_CAPABILITIES = CurrentAmplifierCapabilities(
     ),
     dc_bias=DcBiasCapabilities(enabled=Access(read=True, write=True)),
     input_compensation=CompensationCapabilities(enabled=Access(read=True, write=True)),
+    bias_compensation_source=SelectableCapabilities(
+        access=Access(read=True, write=True),
+        options=(BiasCompensationSource.MANUAL, BiasCompensationSource.DAC),
+    ),
 )
 
 #: The default tree: nothing is supported or readable, so every capability gate
@@ -130,7 +137,7 @@ class _FakeAmplifier(CurrentAmplifierProtocol):
 
     Subclassing the protocol keeps the capability properties and the
     ``NotImplementedError`` stubs of the controls the EBIC board does not
-    implement; only the four implemented writes are overridden. ``capabilities``
+    implement; only the five implemented writes are overridden. ``capabilities``
     defaults to `FULL_CAPABILITIES` and may be shadowed per instance through the
     ``capabilities`` keyword. ``state`` is the snapshot `read_data` returns;
     ``read_exc`` makes it raise and ``control_exc`` makes every setter raise.
@@ -175,6 +182,7 @@ class _FakeAmplifier(CurrentAmplifierProtocol):
             output_overload=False,
             input_compensation_enabled=False,
             input_compensation_level=0.0,
+            bias_compensation_source=BiasCompensationSource.DAC,
             inverted=False,
         )
         self.read_exc: Exception | None = None
@@ -183,10 +191,13 @@ class _FakeAmplifier(CurrentAmplifierProtocol):
         self.boost_gain = 1.0
         self.dc_bias_enabled = False
         self.input_compensation_enabled = False
+        self.bias_compensation_source = BiasCompensationSource.DAC
         self.select_feedback_resistor_calls: list[float] = []
         self.set_boost_gain_calls: list[float] = []
         self.set_dc_bias_calls: list[bool] = []
         self.set_input_compensation_calls: list[bool] = []
+        self.set_bias_compensation_source_calls: list[BiasCompensationSource] = []
+        self.control_calls: list[tuple[str, object]] = []
 
     def _raise_control(self) -> None:
         if self.control_exc is not None:
@@ -209,6 +220,7 @@ class _FakeAmplifier(CurrentAmplifierProtocol):
 
     async def select_feedback_resistor(self, resistance_ohm: float) -> None:
         self.select_feedback_resistor_calls.append(resistance_ohm)
+        self.control_calls.append(("select_feedback_resistor", resistance_ohm))
         self._raise_control()
         self.feedback_resistor_ohm = resistance_ohm
 
@@ -217,6 +229,7 @@ class _FakeAmplifier(CurrentAmplifierProtocol):
 
     async def set_boost_gain(self, gain: float) -> None:
         self.set_boost_gain_calls.append(gain)
+        self.control_calls.append(("set_boost_gain", gain))
         self._raise_control()
         self.boost_gain = gain
 
@@ -225,16 +238,30 @@ class _FakeAmplifier(CurrentAmplifierProtocol):
 
     async def set_dc_bias(self, enabled: bool) -> None:
         self.set_dc_bias_calls.append(enabled)
+        self.control_calls.append(("set_dc_bias", enabled))
         self._raise_control()
         self.dc_bias_enabled = enabled
+        self.state = msgspec.structs.replace(self.state, dc_bias_enabled=enabled)
 
     async def get_input_compensation(self) -> bool:
         return self.input_compensation_enabled
 
     async def set_input_compensation(self, enabled: bool) -> None:
         self.set_input_compensation_calls.append(enabled)
+        self.control_calls.append(("set_input_compensation", enabled))
         self._raise_control()
         self.input_compensation_enabled = enabled
+        self.state = msgspec.structs.replace(self.state, input_compensation_enabled=enabled)
+
+    async def get_bias_compensation_source(self) -> BiasCompensationSource:
+        return self.bias_compensation_source
+
+    async def set_bias_compensation_source(self, source: BiasCompensationSource) -> None:
+        self.set_bias_compensation_source_calls.append(source)
+        self.control_calls.append(("set_bias_compensation_source", source))
+        self._raise_control()
+        self.bias_compensation_source = source
+        self.state = msgspec.structs.replace(self.state, bias_compensation_source=source)
 
 
 class _FakeTcpAmplifier(_FakeAmplifier):
@@ -289,6 +316,7 @@ def make_device_settings(
     poll: bool = True,
     poll_interval: float = 1.0,
     relay_settle_s: float | None = None,
+    bias_compensation_source: Literal["manual", "dac"] = "dac",
 ) -> AmplifierDeviceSettings:
     """Build one device entry; the address defaults to the plugin's value."""
     return AmplifierDeviceSettings(
@@ -298,6 +326,7 @@ def make_device_settings(
         poll=poll,
         poll_interval=poll_interval,
         relay_settle_s=relay_settle_s,
+        bias_compensation_source=bias_compensation_source,
     )
 
 

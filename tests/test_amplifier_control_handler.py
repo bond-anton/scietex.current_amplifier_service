@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import replace
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, cast
@@ -402,6 +403,15 @@ class _StubWorker:
         self.settings = settings if settings is not None else make_settings()
         self.service_name = "test"
         self.instance_id = "inst"
+        self._device_locks: dict[str, asyncio.Lock] = {}
+
+    def device_lock(self, device: str) -> asyncio.Lock:
+        """Match the worker's per-device lock so the handler's write path works."""
+        lock = self._device_locks.get(device)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._device_locks[device] = lock
+        return lock
 
 
 def _worker_for(
@@ -1638,3 +1648,71 @@ async def test_write_exception_mapping(exc, error_code, retryable, unhealthy) ->
         assert "(write outcome unknown; do not retry)" in result.error
     else:
         assert result.payload == b""
+
+
+@pytest.mark.asyncio
+async def test_command_apply_waits_for_the_device_lock() -> None:
+    """A control write cannot start while the startup restore owns the device."""
+    worker = _worker(DEVICE)
+    amplifier = worker.amplifiers[DEVICE]
+    task = _make_task(AMPLIFIER_SET_DC_BIAS_TASK_NAME, {"device": DEVICE, "dc_bias_enabled": True})
+    lock = worker.device_lock(DEVICE)
+
+    async with lock:
+        pending = asyncio.create_task(_handler(worker).handle(task, capabilities=_make_capabilities()))
+        for _ in range(3):
+            await asyncio.sleep(0)
+        assert amplifier.set_dc_bias_calls == []
+        assert amplifier.read_calls == 0
+
+    result = await pending
+
+    assert result.status == "success", result.error
+    assert amplifier.set_dc_bias_calls == [True]
+
+
+@pytest.mark.asyncio
+async def test_command_read_back_holds_the_device_lock() -> None:
+    """The read-back is inside the lock too, so a second command cannot interleave."""
+    worker = _worker(DEVICE)
+    amplifier = worker.amplifiers[DEVICE]
+    read_started = asyncio.Event()
+    release = asyncio.Event()
+    original = amplifier.read_data
+
+    async def blocked_read() -> AmplifierState:
+        read_started.set()
+        await release.wait()
+        return await original()
+
+    amplifier.read_data = blocked_read
+    first = asyncio.create_task(
+        _handler(worker).handle(
+            _make_task(
+                AMPLIFIER_SET_BIAS_COMPENSATION_SOURCE_TASK_NAME,
+                {"device": DEVICE, "bias_compensation_source": "manual"},
+            ),
+            capabilities=_make_capabilities(),
+        )
+    )
+    await read_started.wait()
+    lock = worker.device_lock(DEVICE)
+    assert lock.locked() is True
+
+    second = asyncio.create_task(
+        _handler(worker).handle(
+            _make_task(AMPLIFIER_SET_BOOST_GAIN_TASK_NAME, {"device": DEVICE, "boost_gain": 3.0}),
+            capabilities=_make_capabilities(),
+        )
+    )
+    for _ in range(3):
+        await asyncio.sleep(0)
+    assert amplifier.set_boost_gain_calls == []
+
+    release.set()
+    first_result, second_result = await asyncio.gather(first, second)
+
+    assert first_result.status == "success", first_result.error
+    assert second_result.status == "success", second_result.error
+    assert amplifier.set_bias_compensation_source_calls == [BiasCompensationSource.MANUAL]
+    assert amplifier.set_boost_gain_calls == [3.0]

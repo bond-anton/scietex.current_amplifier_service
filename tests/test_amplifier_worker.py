@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import datetime
 
 import msgspec
@@ -19,12 +20,18 @@ from _helpers import (
     make_tcp_transport,
     register_fake_driver,
 )
-from scietex.hal.current_amplifier.base.capabilities import FilterType
+from scietex.hal.current_amplifier.base import BiasCompensationSource
+from scietex.hal.current_amplifier.base.capabilities import Access, FilterType, SelectableCapabilities
 from scietex.hal.current_amplifier.base.data import AmplifierState, FilterSetting
 from scietex.hal.current_amplifier.scietex.ebic.modbus.v1 import GatewayBusy
 from scietex.service import ValkeyWorker, ValkeyWorkerConfig
 
-from scietex.current_amplifier_service.amplifier_worker import AmplifierStats, CurrentAmplifierWorker
+from scietex.current_amplifier_service.amplifier_worker import (
+    RESTORE_MAX_ATTEMPTS,
+    AmplifierStats,
+    CurrentAmplifierWorker,
+    _RestoreScope,
+)
 from scietex.current_amplifier_service.config import (
     CURRENT_AMPLIFIER_CONFIG_FILE,
     CURRENT_AMPLIFIER_CONFIG_SUBDIR,
@@ -527,6 +534,9 @@ async def test_poll_loop_publishes_one_reading_per_iteration(tmp_path, monkeypat
         input_compensation_level=1.5,
         inverted=None,
     )
+    # The startup restore has its own tests; this one measures the published
+    # reading, so drop the pending scope and keep the state exactly as set.
+    worker._restore_pending.clear()
 
     client = _FakeClient()
     monkeypatch.setattr(worker, "_client", client)
@@ -1628,3 +1638,472 @@ async def test_cancel_poll_tasks_leaves_no_live_task_for_the_device(tmp_path, mo
     finally:
         await _drain_poll_task(amplifier, task)
         await worker.close_amplifiers()
+
+
+# ---------------------------------------------------------------------------
+# Startup relay-state restore
+# ---------------------------------------------------------------------------
+
+
+def _with_state(amplifier, **overrides):
+    """Replace fields on the fake's snapshot without touching its live attributes."""
+    amplifier.state = msgspec.structs.replace(amplifier.state, **overrides)
+    return amplifier.state
+
+
+@pytest.mark.asyncio
+async def test_startup_restore_disables_bias_and_compensation_then_applies_source(tmp_path, caplog) -> None:
+    """A cold start opens both enabling relays before switching the selector."""
+    worker = _make_worker(tmp_path)
+    await worker._build_amplifiers(make_settings({"preamp": make_device_settings()}))
+    amplifier = worker.amplifiers["preamp"]
+    state = _with_state(
+        amplifier,
+        bias_compensation_source=BiasCompensationSource.MANUAL,
+        dc_bias_enabled=True,
+        input_compensation_enabled=True,
+    )
+
+    with caplog.at_level(logging.INFO):
+        restored = await worker._apply_restore("preamp", state)
+
+    assert amplifier.control_calls == [
+        ("set_dc_bias", False),
+        ("set_input_compensation", False),
+        ("set_bias_compensation_source", BiasCompensationSource.DAC),
+    ]
+    assert amplifier.select_feedback_resistor_calls == []
+    assert amplifier.set_boost_gain_calls == []
+    assert restored.bias_compensation_source is BiasCompensationSource.DAC
+    assert restored.dc_bias_enabled is False
+    assert restored.input_compensation_enabled is False
+    assert worker._restore_pending == {}
+    messages = [record.getMessage() for record in caplog.records]
+    assert (
+        "Startup relay state applied for amplifier 'preamp': dc_bias on->off, input_compensation on->off, source manual->dac"
+    ) in messages
+
+
+@pytest.mark.asyncio
+async def test_startup_restore_is_idempotent_when_the_board_already_matches(tmp_path, caplog) -> None:
+    """A board already in the safe state costs zero writes and zero extra reads."""
+    worker = _make_worker(tmp_path)
+    await worker._build_amplifiers(make_settings({"preamp": make_device_settings()}))
+    amplifier = worker.amplifiers["preamp"]
+
+    with caplog.at_level(logging.INFO):
+        restored = await worker._apply_restore("preamp", amplifier.state)
+
+    assert amplifier.control_calls == []
+    assert amplifier.read_calls == 1
+    assert restored is amplifier.state
+    assert worker._restore_pending == {}
+    messages = [record.getMessage() for record in caplog.records]
+    assert "Startup relay state for amplifier 'preamp' already matches config" in messages
+
+
+@pytest.mark.asyncio
+async def test_startup_restore_runs_once_per_generation_after_reconnect(tmp_path, caplog) -> None:
+    """Consuming the pending scope makes a later contact a pure read."""
+    worker = _make_worker(tmp_path)
+    await worker._build_amplifiers(make_settings({"preamp": make_device_settings()}))
+    amplifier = worker.amplifiers["preamp"]
+    _with_state(
+        amplifier,
+        bias_compensation_source=BiasCompensationSource.MANUAL,
+        dc_bias_enabled=True,
+        input_compensation_enabled=True,
+    )
+
+    with caplog.at_level(logging.INFO):
+        await worker._apply_restore("preamp", amplifier.state)
+        # A reconnect reports the power-on state again; without a pending scope
+        # the worker must not re-disable the operator's bias.
+        _with_state(
+            amplifier,
+            bias_compensation_source=BiasCompensationSource.MANUAL,
+            dc_bias_enabled=True,
+            input_compensation_enabled=True,
+        )
+        await worker._apply_restore("preamp", amplifier.state)
+
+    assert amplifier.control_calls == [
+        ("set_dc_bias", False),
+        ("set_input_compensation", False),
+        ("set_bias_compensation_source", BiasCompensationSource.DAC),
+    ]
+    applied = [record.getMessage() for record in caplog.records if "Startup relay state applied" in record.getMessage()]
+    assert len(applied) == 1
+
+
+@pytest.mark.asyncio
+async def test_startup_restore_keeps_pending_when_the_read_fails(tmp_path) -> None:
+    """A failed contact leaves the scope pending for the next successful one."""
+    worker = _make_worker(tmp_path)
+    await worker._build_amplifiers(make_settings({"preamp": make_device_settings()}))
+    amplifier = worker.amplifiers["preamp"]
+    amplifier.read_exc = RuntimeError("bus down")
+
+    await worker._restore_unpolled(["preamp"])
+
+    assert worker._restore_pending == {"preamp": _RestoreScope.FULL}
+    assert worker.stats["preamp"].error_count == 1
+    assert worker.stats["preamp"].last_error == "bus down"
+    assert amplifier.read_calls == 1
+
+    amplifier.read_exc = None
+    await worker._restore_unpolled(["preamp"])
+
+    assert worker._restore_pending == {}
+    assert amplifier.read_calls == 3
+    assert worker.stats["preamp"].last_error is None
+
+
+@pytest.mark.asyncio
+async def test_startup_restore_warns_and_retries_a_failed_write(tmp_path, caplog) -> None:
+    """A relay transition failure is contained and counted per generation."""
+    worker = _make_worker(tmp_path)
+    await worker._build_amplifiers(make_settings({"preamp": make_device_settings()}))
+    amplifier = worker.amplifiers["preamp"]
+    _with_state(amplifier, bias_compensation_source=BiasCompensationSource.MANUAL)
+    amplifier.control_exc = RuntimeError("relay stuck")
+
+    with caplog.at_level(logging.WARNING):
+        await worker._apply_restore("preamp", amplifier.state)
+        await worker._apply_restore("preamp", amplifier.state)
+
+    assert worker._restore_pending == {"preamp": _RestoreScope.FULL}
+    assert worker.stats["preamp"].error_count == 2
+    assert worker.stats["preamp"].last_error == "relay stuck"
+    messages = [record.getMessage() for record in caplog.records]
+    assert "Failed to restore startup relay state for amplifier 'preamp' (attempt 1/3): relay stuck" in messages
+    assert "Failed to restore startup relay state for amplifier 'preamp' (attempt 2/3): relay stuck" in messages
+
+
+@pytest.mark.asyncio
+async def test_startup_restore_keeps_retrying_after_the_attempt_limit(tmp_path, caplog) -> None:
+    """The cap logs once at ERROR, then retries quietly without inflating errors."""
+    worker = _make_worker(tmp_path)
+    await worker._build_amplifiers(make_settings({"preamp": make_device_settings()}))
+    amplifier = worker.amplifiers["preamp"]
+    _with_state(amplifier, bias_compensation_source=BiasCompensationSource.MANUAL)
+    amplifier.control_exc = RuntimeError("relay stuck")
+
+    with caplog.at_level(logging.DEBUG):
+        for _ in range(RESTORE_MAX_ATTEMPTS + 2):
+            await worker._apply_restore("preamp", amplifier.state)
+
+    assert worker._restore_pending == {"preamp": _RestoreScope.FULL}
+    assert worker._restore_attempts == {"preamp": RESTORE_MAX_ATTEMPTS + 2}
+    stats = worker.stats["preamp"]
+    assert stats.error_count == RESTORE_MAX_ATTEMPTS
+    assert stats.last_error == "relay stuck"
+    records = [record for record in caplog.records if "startup relay state" in record.getMessage().lower()]
+    errors = [record.getMessage() for record in records if record.levelno == logging.ERROR]
+    warnings = [record.getMessage() for record in records if record.levelno == logging.WARNING]
+    debugs = [record.getMessage() for record in records if record.levelno == logging.DEBUG]
+    assert errors == [
+        f"Startup relay state for amplifier 'preamp' reached {RESTORE_MAX_ATTEMPTS} failed attempts; "
+        "continuing to retry: relay stuck"
+    ]
+    assert len(warnings) == RESTORE_MAX_ATTEMPTS - 1
+    assert debugs == [
+        f"Failed to restore startup relay state for amplifier 'preamp' (attempt {RESTORE_MAX_ATTEMPTS + 1}): relay stuck",
+        f"Failed to restore startup relay state for amplifier 'preamp' (attempt {RESTORE_MAX_ATTEMPTS + 2}): relay stuck",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_rebuild_preserves_an_unconsumed_restore_scope_and_its_attempts(tmp_path) -> None:
+    """A rebuild that changes no relay setting must not lose a failed FULL."""
+    worker = _make_worker(tmp_path)
+    await worker._build_amplifiers(make_settings({"preamp": make_device_settings()}))
+    worker._startup_complete = True
+    worker._restore_pending["preamp"] = _RestoreScope.FULL
+    worker._restore_attempts["preamp"] = 2
+
+    await worker._build_amplifiers(make_settings({"preamp": make_device_settings()}))
+
+    assert worker._restore_pending == {"preamp": _RestoreScope.FULL}
+    assert worker._restore_attempts == {"preamp": 2}
+
+
+@pytest.mark.asyncio
+async def test_startup_restore_returns_a_fresh_snapshot_after_a_failed_write(tmp_path) -> None:
+    """A failed write re-reads once so the published state is not stale."""
+    worker = _make_worker(tmp_path)
+    await worker._build_amplifiers(make_settings({"preamp": make_device_settings()}))
+    amplifier = worker.amplifiers["preamp"]
+    stale = _with_state(amplifier, dc_bias_enabled=True)
+    fresh = _with_state(
+        amplifier,
+        dc_bias_enabled=False,
+        bias_compensation_source=BiasCompensationSource.MANUAL,
+    )
+    amplifier.control_exc = RuntimeError("relay stuck")
+
+    restored = await worker._apply_restore("preamp", stale)
+
+    assert restored is fresh
+    assert restored.dc_bias_enabled is False
+    assert restored.bias_compensation_source is BiasCompensationSource.MANUAL
+    assert worker._restore_pending == {"preamp": _RestoreScope.FULL}
+    assert worker.stats["preamp"].error_count == 1
+
+
+@pytest.mark.parametrize(
+    ("stale_bias", "fresh_bias", "expected_calls"),
+    [
+        (True, False, []),
+        (False, True, [("set_dc_bias", False)]),
+    ],
+)
+@pytest.mark.asyncio
+async def test_startup_restore_decides_on_a_fresh_read_under_the_lock(
+    tmp_path, stale_bias, fresh_bias, expected_calls
+) -> None:
+    """An enable flipped after the caller's read must not skew the restore."""
+    worker = _make_worker(tmp_path)
+    await worker._build_amplifiers(make_settings({"preamp": make_device_settings()}))
+    amplifier = worker.amplifiers["preamp"]
+    stale = _with_state(amplifier, dc_bias_enabled=stale_bias)
+    amplifier.state = msgspec.structs.replace(amplifier.state, dc_bias_enabled=fresh_bias)
+
+    restored = await worker._apply_restore("preamp", stale)
+
+    assert amplifier.control_calls == expected_calls
+    assert restored.dc_bias_enabled is False
+    assert worker._restore_pending == {}
+
+
+@pytest.mark.asyncio
+async def test_source_change_does_not_downgrade_an_unconsumed_full_scope(tmp_path) -> None:
+    """A selector change after a failed start keeps the enables-off duty."""
+    worker = _make_worker(tmp_path)
+    await worker._build_amplifiers(make_settings({"preamp": make_device_settings(bias_compensation_source="manual")}))
+    worker._startup_complete = True
+    worker._restore_pending["preamp"] = _RestoreScope.FULL
+    worker._restore_attempts["preamp"] = 2
+
+    await worker._build_amplifiers(make_settings({"preamp": make_device_settings(bias_compensation_source="dac")}))
+
+    assert worker._restore_pending == {"preamp": _RestoreScope.FULL}
+    assert worker._restore_attempts == {"preamp": 2}
+
+
+@pytest.mark.asyncio
+async def test_startup_restore_source_only_when_the_configured_source_changes(tmp_path) -> None:
+    """A live selector change re-drives only the selector; bias stays on."""
+    worker = _make_worker(tmp_path)
+    await worker._build_amplifiers(make_settings({"preamp": make_device_settings(bias_compensation_source="manual")}))
+    worker._startup_complete = True
+    # The cold-start FULL was consumed; only a live change of the selector
+    # remains, so the enables must be left alone.
+    worker._restore_pending.clear()
+    await worker._build_amplifiers(make_settings({"preamp": make_device_settings(bias_compensation_source="dac")}))
+    amplifier = worker.amplifiers["preamp"]
+    state = _with_state(
+        amplifier,
+        bias_compensation_source=BiasCompensationSource.MANUAL,
+        dc_bias_enabled=True,
+        input_compensation_enabled=True,
+    )
+
+    restored = await worker._apply_restore("preamp", state)
+
+    assert amplifier.control_calls == [("set_bias_compensation_source", BiasCompensationSource.DAC)]
+    assert restored.bias_compensation_source is BiasCompensationSource.DAC
+    assert restored.dc_bias_enabled is True
+    assert restored.input_compensation_enabled is True
+
+
+@pytest.mark.asyncio
+async def test_startup_restore_ignores_unrelated_settings_changes(tmp_path) -> None:
+    """A relabel is not a reason to touch a relay."""
+    worker = _make_worker(tmp_path)
+    await worker._build_amplifiers(make_settings({"preamp": make_device_settings(label="old")}))
+    worker._startup_complete = True
+    # The cold-start FULL was consumed by the first contact; only a fresh
+    # generation can arm one again.
+    worker._restore_pending.clear()
+    await worker._build_amplifiers(make_settings({"preamp": make_device_settings(label="new")}))
+    amplifier = worker.amplifiers["preamp"]
+    state = _with_state(
+        amplifier,
+        bias_compensation_source=BiasCompensationSource.MANUAL,
+        dc_bias_enabled=True,
+        input_compensation_enabled=True,
+    )
+
+    restored = await worker._apply_restore("preamp", state)
+
+    assert worker._restore_pending == {}
+    assert amplifier.control_calls == []
+    assert restored.bias_compensation_source is BiasCompensationSource.MANUAL
+    assert restored.dc_bias_enabled is True
+
+
+@pytest.mark.asyncio
+async def test_startup_restore_is_full_for_a_newly_added_device(tmp_path) -> None:
+    """An added board gets the full safe state; the untouched board gets nothing."""
+    worker = _make_worker(tmp_path)
+    await worker._build_amplifiers(make_settings({"a": make_device_settings(address=2)}))
+    worker._startup_complete = True
+    # ``a``'s cold-start restore already happened, so the rebuild owes it nothing.
+    worker._restore_pending.clear()
+
+    await worker._build_amplifiers(
+        make_settings(
+            {
+                "a": make_device_settings(address=2),
+                "b": make_device_settings(address=4),
+            }
+        )
+    )
+
+    assert worker._restore_pending == {"b": _RestoreScope.FULL}
+
+
+@pytest.mark.asyncio
+async def test_startup_restore_warns_when_the_board_lacks_a_source_selector(tmp_path, caplog) -> None:
+    """Without the selector the worker says so and still applies the safe enables."""
+    worker = _make_worker(tmp_path)
+    await worker._build_amplifiers(make_settings({"preamp": make_device_settings()}))
+    amplifier = worker.amplifiers["preamp"]
+    amplifier.capabilities = replace(
+        amplifier.capabilities,
+        bias_compensation_source=SelectableCapabilities(access=Access(read=True, write=False), options=()),
+    )
+    state = _with_state(
+        amplifier,
+        bias_compensation_source=BiasCompensationSource.MANUAL,
+        dc_bias_enabled=True,
+        input_compensation_enabled=True,
+    )
+
+    with caplog.at_level(logging.WARNING):
+        restored = await worker._apply_restore("preamp", state)
+
+    assert amplifier.control_calls == [
+        ("set_dc_bias", False),
+        ("set_input_compensation", False),
+    ]
+    assert restored.bias_compensation_source is BiasCompensationSource.MANUAL
+    messages = [record.getMessage() for record in caplog.records]
+    assert ("Amplifier 'preamp' does not support bias compensation source; startup relay state left unchanged") in messages
+
+
+@pytest.mark.asyncio
+async def test_startup_restore_writes_an_unknown_source(tmp_path, caplog) -> None:
+    """An unreadable selector counts as a mismatch and is driven to config."""
+    worker = _make_worker(tmp_path)
+    await worker._build_amplifiers(make_settings({"preamp": make_device_settings()}))
+    amplifier = worker.amplifiers["preamp"]
+    state = _with_state(amplifier, bias_compensation_source=None)
+
+    with caplog.at_level(logging.INFO):
+        restored = await worker._apply_restore("preamp", state)
+
+    assert amplifier.control_calls == [("set_bias_compensation_source", BiasCompensationSource.DAC)]
+    assert restored.bias_compensation_source is BiasCompensationSource.DAC
+    messages = [record.getMessage() for record in caplog.records]
+    assert "Startup relay state applied for amplifier 'preamp': source unknown->dac" in messages
+
+
+@pytest.mark.asyncio
+async def test_poll_loop_applies_startup_restore_before_publishing(tmp_path, monkeypatch) -> None:
+    """The published reading and stats describe the board after the restore."""
+    worker = _make_worker(tmp_path)
+    await worker._build_amplifiers(make_settings({"preamp": make_device_settings()}))
+    amplifier = worker.amplifiers["preamp"]
+    _with_state(
+        amplifier,
+        bias_compensation_source=BiasCompensationSource.MANUAL,
+        dc_bias_enabled=True,
+        input_compensation_enabled=True,
+    )
+    client = _FakeClient()
+    monkeypatch.setattr(worker, "_client", client)
+
+    async def cancel_after_one(_delay: float) -> None:
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(worker, "_sleep", cancel_after_one)
+
+    with pytest.raises(asyncio.CancelledError):
+        await _start_recorded_poll(worker, "preamp")
+
+    assert len(client.calls) == 1
+    fields = dict(client.calls[0][1])
+    assert fields[b"dc_bias_enabled"] == b"0"
+    assert fields[b"input_compensation_enabled"] == b"0"
+    stats = worker.stats["preamp"]
+    assert stats.last_state is not None
+    assert stats.last_state.bias_compensation_source is BiasCompensationSource.DAC
+    assert stats.last_state.dc_bias_enabled is False
+    assert stats.last_state.input_compensation_enabled is False
+    assert worker._restore_pending == {}
+
+
+@pytest.mark.asyncio
+async def test_initialize_restores_a_device_outside_the_poll_plan_once(tmp_path, monkeypatch, caplog) -> None:
+    """``poll=false`` gets one explicit restore pass instead of a poll loop."""
+    from scietex.service import ValkeyWorker
+
+    async def fake_initialize(self) -> bool:
+        return True
+
+    monkeypatch.setattr(ValkeyWorker, "initialize", fake_initialize)
+    _write_config(tmp_path, make_settings({"preamp": make_device_settings(poll=False)}))
+    worker = _make_worker(tmp_path)
+
+    with caplog.at_level(logging.INFO):
+        assert await worker.initialize() is True
+        assert worker._restore_tasks
+        await asyncio.gather(*worker._restore_tasks)
+
+    amplifier = worker.amplifiers["preamp"]
+    assert amplifier.read_calls == 2
+    assert worker._restore_pending == {}
+    messages = [record.getMessage() for record in caplog.records]
+    assert "Startup relay state will be restored for ['preamp']" in messages
+    assert "Amplifier 'preamp' is outside the poll plan; applying startup relay state once" in messages
+    assert "Startup relay state for amplifier 'preamp' already matches config" in messages
+    await worker.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_poll_loop_survives_a_failed_startup_restore(tmp_path, monkeypatch) -> None:
+    """A failed relay transition is a warning, not a dead poll loop."""
+    worker = _make_worker(tmp_path)
+    await worker._build_amplifiers(make_settings({"preamp": make_device_settings()}))
+    amplifier = worker.amplifiers["preamp"]
+    _with_state(amplifier, bias_compensation_source=BiasCompensationSource.MANUAL)
+    amplifier.control_exc = RuntimeError("relay stuck")
+
+    async def cancel_after_one(_delay: float) -> None:
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(worker, "_sleep", cancel_after_one)
+
+    with pytest.raises(asyncio.CancelledError):
+        await _start_recorded_poll(worker, "preamp")
+
+    stats = worker.stats["preamp"]
+    assert stats.reading_count == 1
+    assert stats.error_count == 1
+    assert stats.last_error == "relay stuck"
+    assert stats.last_state is not None
+    assert stats.last_state.bias_compensation_source is BiasCompensationSource.MANUAL
+    assert worker._restore_pending == {"preamp": _RestoreScope.FULL}
+
+
+@pytest.mark.asyncio
+async def test_device_lock_is_stable_across_registry_rebuilds(tmp_path) -> None:
+    """The handler and the restore must always meet on the same lock object."""
+    worker = _make_worker(tmp_path)
+    lock = worker.device_lock("preamp")
+
+    await worker._build_amplifiers(make_settings({"preamp": make_device_settings()}))
+    assert worker.device_lock("preamp") is lock
+    assert lock.locked() is False
