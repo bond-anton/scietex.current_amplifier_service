@@ -12,7 +12,7 @@ classifiers = [
 ]
 dependencies = [
   "scietex.service[valkey]~=6.5.0",
-  "scietex.hal.current_amplifier>=0.7.1,<1.0.0",
+  "scietex.hal.current_amplifier>=0.13.1,<1.0.0",
   "scietex.hal.serial>=2.7.2,<3.0.0",
 ]
 dynamic = ["version"]

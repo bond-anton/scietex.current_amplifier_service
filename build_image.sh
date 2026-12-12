@@ -38,6 +38,9 @@ main() {
     local image="registry.buro-nts.ru/scietex-current-amplifier-service"
     local temp_manifest="${image}:build-temp"
     local push_latest=false
+    # Overridable so an arm64 build host produces native arm64 only: pulling the
+    # amd64 half there would need qemu emulation. amd64 is built elsewhere.
+    local platforms="${PLATFORMS:-linux/amd64,linux/arm64}"
 
     # Parse command line arguments
     while [[ $# -gt 0 ]]; do
@@ -62,7 +65,7 @@ main() {
 
     # Build the multi-architecture image. VERSION selects the published wheel to
     # install, so the image matches the PyPI artifact for this version.
-    if ! podman build --platform linux/amd64,linux/arm64 --build-arg "VERSION=${version}" --manifest "${temp_manifest}" .; then
+    if ! podman build --platform "${platforms}" --build-arg "VERSION=${version}" --manifest "${temp_manifest}" .; then
         echo "Error: Build failed" >&2
         return 1
     fi
